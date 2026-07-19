@@ -65,16 +65,27 @@ def test_binary_and_concurrent_pread(tmpfile):
     _run(run)
 
 
-def test_append(tmpfile):
+def test_append_not_supported(tmpfile):
     async def run():
-        async with zioloop.open(tmpfile, "w") as f:
-            await f.write("head\n")
-        async with zioloop.open(tmpfile, "a") as f:
-            assert await f.tell() == 5  # positioned at end
-            await f.write("tail\n")
+        with pytest.raises(NotImplementedError):
+            await zioloop.open(tmpfile, "a")
 
     _run(run)
-    assert open(tmpfile).read() == "head\ntail\n"
+
+
+def test_r_plus_mixed_read_write(tmpfile):
+    # A write after a read (no intervening seek) must land at the logical
+    # position, not past the read-ahead buffer.
+    async def run():
+        async with zioloop.open(tmpfile, "wb") as f:
+            await f.write(b"AAAABBBB")
+        async with zioloop.open(tmpfile, "r+b") as f:
+            assert await f.read(4) == b"AAAA"
+            await f.write(b"XXXX")            # must overwrite at offset 4
+        async with zioloop.open(tmpfile, "rb") as f:
+            return await f.read()
+
+    assert _run(run) == b"AAAAXXXX"
 
 
 def test_utf8_roundtrip(tmpfile):

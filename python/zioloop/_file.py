@@ -52,7 +52,13 @@ def _parse_mode(mode):
         readable, writable = plus, True
         flags |= _CREATE | _WRITE | _TRUNC | (_READ if plus else 0)
     elif m == "a":
-        readable, writable = plus, True
+        # Append is emulated (open at file size + positional writes), which is
+        # not atomic against concurrent appenders and stops targeting EOF after
+        # a seek, so it diverges from builtins.open("a"). Disabled until done
+        # properly; the emulation below (and the `append` open path) stays for
+        # when we re-enable it.
+        raise NotImplementedError("append mode ('a') is not yet supported")
+        readable, writable = plus, True  # noqa: unreachable (kept for re-enable)
         flags |= _CREATE | _WRITE | (_READ if plus else 0)
     elif m == "x":
         readable, writable = plus, True
@@ -109,10 +115,25 @@ class _AsyncFileIO:
         if not self._writable:
             raise io.UnsupportedOperation("not writable")
 
+    # Reconcile the read-ahead and write-behind buffers when switching direction
+    # on an r+ file: reads and writes share the raw offset (_pos), which sits
+    # len(_rbuf) ahead of the logical position, so a naive write after a read
+    # would land past the unconsumed bytes.
+    async def _switch_to_read(self):
+        if self._wbuf:
+            await self.flush()
+
+    def _switch_to_write(self):
+        if self._rbuf:
+            if self._seekable:
+                self._pos -= len(self._rbuf)  # rewind past the read-ahead
+            self._rbuf = b""
+
     # -- read ----------------------------------------------------------------
 
     async def read(self, size=-1):
         self._check_readable()
+        await self._switch_to_read()
         if size is None or size < 0:
             return await self._readall()
         while len(self._rbuf) < size:
@@ -135,6 +156,7 @@ class _AsyncFileIO:
 
     async def readline(self, size=-1):
         self._check_readable()
+        await self._switch_to_read()
         parts = []
         total = 0
         while True:
@@ -197,6 +219,7 @@ class _AsyncFileIO:
 
     async def write(self, data):
         self._check_writable()
+        self._switch_to_write()
         self._wbuf += data
         if len(self._wbuf) >= _CHUNK:
             await self.flush()

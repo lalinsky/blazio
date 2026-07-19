@@ -403,8 +403,12 @@ fn closeRuntime(self: *LoopObject) void {
     // Raw sock ops on suspended tasks are not reaped: their op struct and one
     // Future ref leak (the task itself leaks too). Like stdlib asyncio, close()
     // expects tasks cancelled first; a clean run_until_complete leaves nothing.
+    // Join the pool's workers while the loop is still alive: a worker's
+    // completion callback wakes the owning loop, so the loop must outlive the
+    // threads (matches zio's runtime shutdown). stop() joins; deinit() frees.
+    rt.thread_pool.stop();
     rt.loop.deinit();
-    rt.thread_pool.deinit(); // joins any workers spawned for delegated file ops
+    rt.thread_pool.deinit();
     gpa.destroy(rt);
     self.rt = null;
 }
