@@ -227,7 +227,7 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         # We don't track async generators yet; nothing to finalize.
         return
 
-    async def shutdown_default_executor(self, *args):
+    async def shutdown_default_executor(self, *args):  # *args: ignore the 3.12 timeout arg
         ex = self._default_executor
         self._default_executor = None
         if ex is not None:
