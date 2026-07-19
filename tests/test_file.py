@@ -1,0 +1,148 @@
+"""Native async file I/O: zioloop.open() aiofiles-compatible object (text +
+binary, seekable + streaming) over the loop's _file_* completions."""
+
+import asyncio
+import os
+import tempfile
+
+import pytest
+
+import zioloop
+
+
+def _run(coro_factory):
+    loop = zioloop.new_event_loop()
+    try:
+        return loop.run_until_complete(coro_factory())
+    finally:
+        loop.close()
+
+
+@pytest.fixture
+def tmpfile():
+    d = tempfile.mkdtemp()
+    yield os.path.join(d, "f")
+
+
+def test_text_write_read(tmpfile):
+    async def run():
+        async with zioloop.open(tmpfile, "w") as f:
+            await f.write("line one\n")
+            await f.writelines(["line two\n", "line three\n"])
+        async with zioloop.open(tmpfile, "r") as f:
+            assert await f.read(4) == "line"
+            await f.seek(0)
+            assert await f.readline() == "line one\n"
+            assert await f.readlines() == ["line two\n", "line three\n"]
+
+    _run(run)
+    assert open(tmpfile).read() == "line one\nline two\nline three\n"
+
+
+def test_async_iteration(tmpfile):
+    async def run():
+        async with zioloop.open(tmpfile, "w") as f:
+            await f.write("a\nb\nc\n")
+        got = []
+        async with zioloop.open(tmpfile) as f:
+            async for line in f:
+                got.append(line)
+        return got
+
+    assert _run(run) == ["a\n", "b\n", "c\n"]
+
+
+def test_binary_and_concurrent_pread(tmpfile):
+    async def run():
+        async with zioloop.open(tmpfile, "wb") as f:
+            assert await f.write(b"0123456789") == 10
+        async with zioloop.open(tmpfile, "rb") as f:
+            assert await f.read() == b"0123456789"
+            # three positional reads on one fd, all in flight at once
+            chunks = await asyncio.gather(f.pread(2, 0), f.pread(3, 4), f.pread(2, 8))
+            assert chunks == [b"01", b"456", b"89"]
+
+    _run(run)
+
+
+def test_append(tmpfile):
+    async def run():
+        async with zioloop.open(tmpfile, "w") as f:
+            await f.write("head\n")
+        async with zioloop.open(tmpfile, "a") as f:
+            assert await f.tell() == 5  # positioned at end
+            await f.write("tail\n")
+
+    _run(run)
+    assert open(tmpfile).read() == "head\ntail\n"
+
+
+def test_utf8_roundtrip(tmpfile):
+    text = "héllo · wörld ☃\nsecond\n"
+
+    async def run():
+        async with zioloop.open(tmpfile, "w", encoding="utf-8") as f:
+            await f.write(text)
+        async with zioloop.open(tmpfile, encoding="utf-8") as f:
+            return await f.read()
+
+    assert _run(run) == text
+
+
+def test_truncate_and_seek_end(tmpfile):
+    async def run():
+        async with zioloop.open(tmpfile, "wb") as f:
+            await f.write(b"abcdefgh")
+        async with zioloop.open(tmpfile, "r+b") as f:
+            await f.truncate(3)
+            await f.seek(0, os.SEEK_END)
+            assert await f.tell() == 3
+
+    _run(run)
+    assert os.path.getsize(tmpfile) == 3
+
+
+def test_exclusive_create(tmpfile):
+    async def run():
+        async with zioloop.open(tmpfile, "x") as f:
+            await f.write("first")
+        with pytest.raises(FileExistsError):
+            await zioloop.open(tmpfile, "x")
+
+    _run(run)
+
+
+def test_missing_raises_filenotfound(tmpfile):
+    async def run():
+        with pytest.raises(FileNotFoundError):
+            await zioloop.open(tmpfile + ".nope", "r")
+
+    _run(run)
+
+
+def test_seek_not_allowed_on_pipe():
+    async def run():
+        r, w = os.pipe()
+        os.write(w, b"hello\nworld\n")
+        os.close(w)
+        # wrap the read end as a streaming (non-seekable) file
+        async with zioloop.open(r, "rb") as f:
+            assert f.seekable() is False
+            with pytest.raises(Exception):
+                await f.seek(0)
+            assert await f.readline() == b"hello\n"
+            assert await f.read() == b"world\n"
+
+    _run(run)
+
+
+def test_write_read_large(tmpfile):
+    payload = bytes(range(256)) * 4096  # 1 MiB, forces multiple raw chunks
+
+    async def run():
+        async with zioloop.open(tmpfile, "wb") as f:
+            await f.write(payload)
+        async with zioloop.open(tmpfile, "rb") as f:
+            return await f.read()
+
+    assert _run(run) == payload

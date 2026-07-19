@@ -15,9 +15,10 @@ from __future__ import annotations
 import asyncio
 
 from . import _zioloop
+from ._file import open
 from ._loop import EventLoop
 
-__all__ = ["EventLoop", "EventLoopPolicy", "new_event_loop", "_zioloop"]
+__all__ = ["EventLoop", "EventLoopPolicy", "new_event_loop", "open", "_zioloop"]
 
 
 def new_event_loop() -> EventLoop:

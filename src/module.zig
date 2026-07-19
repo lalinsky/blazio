@@ -17,6 +17,7 @@ const Timeout = zio.Timeout;
 const Duration = zio.Duration;
 const Timestamp = zio.Timestamp;
 const osnet = zio.os.net;
+const zfs = zio.os.fs;
 const iovec = zio.os.iovec;
 const iovec_const = zio.os.iovec_const;
 
@@ -50,6 +51,10 @@ var sockfuture_kwnames: ?*c.PyObject = null; // ("loop",) for vectorcall
 
 const Runtime = struct {
     loop: ev.Loop,
+    /// Worker pool for file ops the backend can't do natively (truncate on
+    /// io_uring; every file op on kqueue/IOCP). Lazy: no threads spawn until an
+    /// op is delegated, so the Linux fast paths never touch it.
+    thread_pool: ev.ThreadPool = undefined,
     /// FIFO of scheduled Handle objects (owned strong refs).
     ready: std.ArrayListUnmanaged(?*c.PyObject) = .empty,
     /// Index of the next handle to run; consumed prefix is compacted away
@@ -344,7 +349,17 @@ fn loopInit(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds: ?*c.PyObject) call
         return -1;
     };
     rt.* = .{ .loop = undefined };
-    rt.loop.init(.{ .allocator = gpa, .do_not_call_callbacks = true }) catch {
+    rt.thread_pool.init(gpa, .{}) catch {
+        gpa.destroy(rt);
+        _ = c.PyErr_SetString(c.PyExc_RuntimeError, "failed to initialize thread pool");
+        return -1;
+    };
+    rt.loop.init(.{
+        .allocator = gpa,
+        .do_not_call_callbacks = true,
+        .thread_pool = &rt.thread_pool,
+    }) catch {
+        rt.thread_pool.deinit();
         gpa.destroy(rt);
         _ = c.PyErr_SetString(c.PyExc_RuntimeError, "failed to initialize zio.ev loop");
         return -1;
@@ -389,6 +404,7 @@ fn closeRuntime(self: *LoopObject) void {
     // Future ref leak (the task itself leaks too). Like stdlib asyncio, close()
     // expects tasks cancelled first; a clean run_until_complete leaves nothing.
     rt.loop.deinit();
+    rt.thread_pool.deinit(); // joins any workers spawned for delegated file ops
     gpa.destroy(rt);
     self.rt = null;
 }
@@ -601,7 +617,27 @@ fn futureSetResult(fut: ?*c.PyObject, value: ?*c.PyObject) void {
     if (r == null) c.PyErr_WriteUnraisable(fut) else c.Py_DecRef(r);
 }
 
-/// Fail `fut` with an OSError carrying the zig error name, unless cancelled.
+/// The most specific Python exception class for a zig error, so callers can
+/// `except FileNotFoundError` / `except ConnectionResetError` as they would with
+/// stdlib asyncio. Shared by the socket, file, and transport paths.
+fn pyExcTypeForZigError(err: anyerror) *c.PyObject {
+    return switch (err) {
+        error.ConnectionResetByPeer => c.PyExc_ConnectionResetError,
+        error.BrokenPipe => c.PyExc_BrokenPipeError,
+        error.ConnectionRefused => c.PyExc_ConnectionRefusedError,
+        error.ConnectionAborted => c.PyExc_ConnectionAbortedError,
+        error.ConnectionTimedOut => c.PyExc_TimeoutError,
+        error.FileNotFound => c.PyExc_FileNotFoundError,
+        error.PathAlreadyExists => c.PyExc_FileExistsError,
+        error.AccessDenied, error.PermissionDenied => c.PyExc_PermissionError,
+        error.IsDir => c.PyExc_IsADirectoryError,
+        error.NotDir => c.PyExc_NotADirectoryError,
+        else => c.PyExc_OSError,
+    };
+}
+
+/// Fail `fut` with the mapped exception carrying the zig error name, unless
+/// cancelled.
 fn futureSetZigError(fut: ?*c.PyObject, err: anyerror) void {
     if (futureCancelled(fut)) return;
     const msg = c.PyUnicode_FromString(@errorName(err)) orelse {
@@ -609,7 +645,7 @@ fn futureSetZigError(fut: ?*c.PyObject, err: anyerror) void {
         return;
     };
     defer c.Py_DecRef(msg);
-    const exc = c.PyObject_CallFunctionObjArgs(c.PyExc_OSError, msg, @as(?*c.PyObject, null)) orelse {
+    const exc = c.PyObject_CallFunctionObjArgs(pyExcTypeForZigError(err), msg, @as(?*c.PyObject, null)) orelse {
         c.PyErr_WriteUnraisable(fut);
         return;
     };
@@ -1237,6 +1273,462 @@ fn loopSockAccept(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.P
 }
 
 // ---------------------------------------------------------------------------
+// Native file I/O
+//
+// Positional (pread/pwrite) and streaming (read/write) file ops over the
+// ev.File* completions, plus open/close/fsync/truncate/size. The Python file
+// object (zioloop.open) drives them: seekable files use positional ops with a
+// tracked offset, pipes/ttys use the streaming ops. Ops a backend can't do
+// natively run on the loop's thread pool, so the same API works on io_uring,
+// kqueue, and IOCP. Every op reuses the SockFuture cancellation machinery.
+// ---------------------------------------------------------------------------
+
+// _file_open flag bits (mirrored in python/zioloop/_file.py).
+const file_flag_create = 1;
+const file_flag_read = 2;
+const file_flag_write = 4;
+const file_flag_trunc = 8;
+const file_flag_excl = 16;
+
+// A file descriptor round-trips through Python as an int; on Windows fd_t is a
+// pointer (HANDLE), elsewhere an integer, so bridge both here.
+fn fileFdToPy(fd: zfs.fd_t) ?*c.PyObject {
+    const v: c_longlong = if (@typeInfo(zfs.fd_t) == .pointer)
+        @bitCast(@as(u64, @intFromPtr(fd)))
+    else
+        @intCast(fd);
+    return c.PyLong_FromLongLong(v);
+}
+
+fn fileFdFromPy(obj: ?*c.PyObject) ?zfs.fd_t {
+    const v = c.PyLong_AsLongLong(obj);
+    if (v == -1 and c.PyErr_Occurred() != null) return null;
+    return if (@typeInfo(zfs.fd_t) == .pointer)
+        @ptrFromInt(@as(usize, @bitCast(v)))
+    else
+        @intCast(v);
+}
+
+fn fileFdArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?zfs.fd_t {
+    return fileFdFromPy(c.PyTuple_GetItem(args, idx) orelse return null);
+}
+
+fn offsetArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?u64 {
+    const obj = c.PyTuple_GetItem(args, idx) orelse return null;
+    const v = c.PyLong_AsUnsignedLongLong(obj);
+    if (v == std.math.maxInt(c_ulonglong) and c.PyErr_Occurred() != null) return null;
+    return @intCast(v);
+}
+
+// -- open / close ------------------------------------------------------------
+
+const OpenOp = struct {
+    fut: *c.PyObject,
+    path: []u8, // owned; the completion borrows it until reaped
+    create: bool,
+    u: union { open: ev.FileOpen, create: ev.FileCreate },
+};
+
+fn buildOpenTuple(r: anytype) ?*c.PyObject {
+    const fd_obj = fileFdToPy(r.fd) orelse return null;
+    const poll_obj = c.PyBool_FromLong(@intFromBool(r.pollable)) orelse {
+        c.Py_DecRef(fd_obj);
+        return null;
+    };
+    const tup = c.PyTuple_New(2) orelse {
+        c.Py_DecRef(fd_obj);
+        c.Py_DecRef(poll_obj);
+        return null;
+    };
+    _ = c.PyTuple_SetItem(tup, 0, fd_obj); // steals
+    _ = c.PyTuple_SetItem(tup, 1, poll_obj); // steals
+    return tup;
+}
+
+fn fileOpenDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *OpenOp = @ptrCast(@alignCast(comp.userdata.?));
+    const res = if (op.create) op.u.create.getResult() else op.u.open.getResult();
+    const outcome: OpOutcome = if (res) |r| blk: {
+        if (buildOpenTuple(r)) |t| break :blk .{ .ok = t };
+        c.PyErr_Clear();
+        break :blk .{ .err = error.OutOfMemory };
+    } else |err| .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.free(op.path);
+    gpa.destroy(op);
+}
+
+/// _file_open(path, flags, mode) -> Future[(fd, pollable)]. `flags` is the
+/// file_flag_* bitmask; `mode` is the create permission bits.
+fn loopFileOpen(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const path_obj = c.PyTuple_GetItem(args, 0) orelse return null;
+    var path_len: c.Py_ssize_t = 0;
+    const path_ptr = c.PyUnicode_AsUTF8AndSize(path_obj, &path_len) orelse return null;
+    const flags_l = c.PyLong_AsLong(c.PyTuple_GetItem(args, 1) orelse return null);
+    if (flags_l == -1 and c.PyErr_Occurred() != null) return null;
+    const mode_l = c.PyLong_AsLong(c.PyTuple_GetItem(args, 2) orelse return null);
+    if (mode_l == -1 and c.PyErr_Occurred() != null) return null;
+    const flags: c_ulong = @bitCast(flags_l);
+
+    const op = gpa.create(OpenOp) catch return c.PyErr_NoMemory();
+    op.path = gpa.alloc(u8, @intCast(path_len)) catch {
+        gpa.destroy(op);
+        return c.PyErr_NoMemory();
+    };
+    @memcpy(op.path, path_ptr[0..@intCast(path_len)]);
+    const fut = newSockFuture(self_obj) orelse {
+        gpa.free(op.path);
+        gpa.destroy(op);
+        return null;
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut);
+    op.create = (flags & file_flag_create) != 0;
+
+    const cwd = zfs.cwd();
+    const cptr: *ev.Completion = if (op.create) blk: {
+        op.u = .{ .create = ev.FileCreate.init(cwd, op.path, .{
+            .read = (flags & file_flag_read) != 0,
+            .truncate = (flags & file_flag_trunc) != 0,
+            .exclusive = (flags & file_flag_excl) != 0,
+            .mode = @intCast(mode_l),
+        }) };
+        break :blk &op.u.create.c;
+    } else blk: {
+        const m: zfs.FileOpenMode = if ((flags & file_flag_write) != 0)
+            (if ((flags & file_flag_read) != 0) .read_write else .write_only)
+        else
+            .read_only;
+        op.u = .{ .open = ev.FileOpen.init(cwd, op.path, .{ .mode = m }) };
+        break :blk &op.u.open.c;
+    };
+    cptr.callback = fileOpenDone;
+    cptr.userdata = op;
+    sockExtra(fut).comp = cptr;
+    rt.loop.add(cptr);
+    return fut;
+}
+
+const CloseOp = struct { close: ev.FileClose, fut: *c.PyObject };
+
+fn fileCloseDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *CloseOp = @ptrCast(@alignCast(comp.userdata.?));
+    const outcome: OpOutcome = if (op.close.getResult()) |_| .{ .ok = null } else |err| .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.destroy(op);
+}
+
+/// _file_close(fd) -> Future[None]
+fn loopFileClose(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const fut = newSockFuture(self_obj) orelse return null;
+    const op = gpa.create(CloseOp) catch {
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut);
+    op.close = ev.FileClose.init(fd);
+    op.close.c.callback = fileCloseDone;
+    op.close.c.userdata = op;
+    sockExtra(fut).comp = &op.close.c;
+    rt.loop.add(&op.close.c);
+    return fut;
+}
+
+// -- read (positional + streaming) -------------------------------------------
+
+const ReadOp = struct {
+    fut: *c.PyObject,
+    iov: [1]iovec,
+    buf: []u8,
+    streaming: bool,
+    u: union { pos: ev.FileRead, stream: ev.FileReadStreaming },
+};
+
+fn fileReadDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *ReadOp = @ptrCast(@alignCast(comp.userdata.?));
+    const res = if (op.streaming) op.u.stream.getResult() else op.u.pos.getResult();
+    const outcome: OpOutcome = if (res) |n|
+        .{ .ok = c.PyBytes_FromStringAndSize(op.buf.ptr, @intCast(n)) }
+    else |err|
+        .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.free(op.buf);
+    gpa.destroy(op);
+}
+
+fn startRead(rt: *Runtime, self_obj: ?*c.PyObject, fd: zfs.fd_t, n: usize, streaming: bool, offset: u64) ?*c.PyObject {
+    const fut = newSockFuture(self_obj) orelse return null;
+    if (n == 0) {
+        const empty = c.PyBytes_FromStringAndSize("", 0) orelse {
+            c.Py_DecRef(fut);
+            return null;
+        };
+        futureSetResult(fut, empty);
+        c.Py_DecRef(empty);
+        return fut;
+    }
+    const op = gpa.create(ReadOp) catch {
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.buf = gpa.alloc(u8, n) catch {
+        gpa.destroy(op);
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut);
+    op.streaming = streaming;
+    const cptr: *ev.Completion = if (streaming) blk: {
+        op.u = .{ .stream = ev.FileReadStreaming.init(fd, ev.ReadBuf.fromSlice(op.buf, op.iov[0..])) };
+        break :blk &op.u.stream.c;
+    } else blk: {
+        op.u = .{ .pos = ev.FileRead.init(fd, ev.ReadBuf.fromSlice(op.buf, op.iov[0..]), offset) };
+        break :blk &op.u.pos.c;
+    };
+    cptr.callback = fileReadDone;
+    cptr.userdata = op;
+    sockExtra(fut).comp = cptr;
+    rt.loop.add(cptr);
+    return fut;
+}
+
+fn readArgs(args: ?*c.PyObject) ?usize {
+    const size_l = c.PyLong_AsSsize_t(c.PyTuple_GetItem(args, 1) orelse return null);
+    if (size_l == -1 and c.PyErr_Occurred() != null) return null;
+    return if (size_l < 0) 0 else @intCast(size_l);
+}
+
+/// _file_pread(fd, size, offset) -> Future[bytes]
+fn loopFilePread(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const n = readArgs(args) orelse return null;
+    const offset = offsetArg(args, 2) orelse return null;
+    return startRead(rt, self_obj, fd, n, false, offset);
+}
+
+/// _file_read(fd, size) -> Future[bytes] (streaming, at the OS position)
+fn loopFileRead(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const n = readArgs(args) orelse return null;
+    return startRead(rt, self_obj, fd, n, true, 0);
+}
+
+// -- write (positional + streaming) ------------------------------------------
+
+const WriteOp = struct {
+    fut: *c.PyObject,
+    rt: *Runtime,
+    fd: zfs.fd_t,
+    view: c.Py_buffer,
+    written: usize,
+    base_offset: u64, // positional start; unused when streaming
+    streaming: bool,
+    iov: [1]iovec_const,
+    u: union { pos: ev.FileWrite, stream: ev.FileWriteStreaming },
+};
+
+fn writeArm(op: *WriteOp) void {
+    const base: [*]const u8 = @ptrCast(op.view.buf.?);
+    const remaining = base[op.written..@intCast(op.view.len)];
+    const cptr: *ev.Completion = if (op.streaming) blk: {
+        op.u = .{ .stream = ev.FileWriteStreaming.init(op.fd, ev.WriteBuf.fromSlice(remaining, op.iov[0..])) };
+        break :blk &op.u.stream.c;
+    } else blk: {
+        op.u = .{ .pos = ev.FileWrite.init(op.fd, ev.WriteBuf.fromSlice(remaining, op.iov[0..]), op.base_offset + op.written) };
+        break :blk &op.u.pos.c;
+    };
+    cptr.callback = fileWriteDone;
+    cptr.userdata = op;
+    sockExtra(op.fut).comp = cptr; // stable address (offset 0 of the union) across re-arms
+    op.rt.loop.add(cptr);
+}
+
+fn fileWriteFinish(op: *WriteOp) void {
+    c.Py_DecRef(op.fut);
+    c.PyBuffer_Release(&op.view);
+    gpa.destroy(op);
+}
+
+fn fileWriteDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *WriteOp = @ptrCast(@alignCast(comp.userdata.?));
+    const outcome: OpOutcome = if (sockExtra(op.fut).cancel_requested)
+        .{ .ok = null }
+    else blk: {
+        const res = if (op.streaming) op.u.stream.getResult() else op.u.pos.getResult();
+        if (res) |n| {
+            op.written += n;
+            if (n != 0 and op.written < @as(usize, @intCast(op.view.len))) {
+                writeArm(op); // short write: send the rest
+                break :blk .{ .pending = {} };
+            }
+            break :blk .{ .ok = c.PyLong_FromSize_t(op.written) };
+        } else |err| break :blk .{ .err = err };
+    };
+    if (finishSockOp(op.fut, outcome)) fileWriteFinish(op);
+}
+
+fn startWrite(rt: *Runtime, self_obj: ?*c.PyObject, fd: zfs.fd_t, data: ?*c.PyObject, streaming: bool, offset: u64) ?*c.PyObject {
+    const op = gpa.create(WriteOp) catch return c.PyErr_NoMemory();
+    if (c.PyObject_GetBuffer(data, &op.view, c.PyBUF_SIMPLE) < 0) {
+        gpa.destroy(op);
+        return null;
+    }
+    const fut = newSockFuture(self_obj) orelse {
+        c.PyBuffer_Release(&op.view);
+        gpa.destroy(op);
+        return null;
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut);
+    op.rt = rt;
+    op.fd = fd;
+    op.written = 0;
+    op.base_offset = offset;
+    op.streaming = streaming;
+    if (op.view.len == 0) {
+        const zero = c.PyLong_FromLong(0) orelse {
+            c.Py_DecRef(fut); // op's ref
+            fileWriteFinish(op);
+            return null;
+        };
+        futureSetResult(fut, zero);
+        c.Py_DecRef(zero);
+        fileWriteFinish(op);
+        return fut;
+    }
+    writeArm(op);
+    return fut;
+}
+
+/// _file_pwrite(fd, data, offset) -> Future[int]
+fn loopFilePwrite(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const data = c.PyTuple_GetItem(args, 1) orelse return null;
+    const offset = offsetArg(args, 2) orelse return null;
+    return startWrite(rt, self_obj, fd, data, false, offset);
+}
+
+/// _file_write(fd, data) -> Future[int] (streaming, at the OS position)
+fn loopFileWrite(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const data = c.PyTuple_GetItem(args, 1) orelse return null;
+    return startWrite(rt, self_obj, fd, data, true, 0);
+}
+
+// -- fsync / truncate / size -------------------------------------------------
+
+const SyncOp = struct { sync: ev.FileSync, fut: *c.PyObject };
+
+fn fileSyncDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *SyncOp = @ptrCast(@alignCast(comp.userdata.?));
+    const outcome: OpOutcome = if (op.sync.getResult()) |_| .{ .ok = null } else |err| .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.destroy(op);
+}
+
+/// _file_fsync(fd, datasync) -> Future[None]
+fn loopFileFsync(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const datasync = c.PyObject_IsTrue(c.PyTuple_GetItem(args, 1) orelse return null) == 1;
+    const fut = newSockFuture(self_obj) orelse return null;
+    const op = gpa.create(SyncOp) catch {
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut);
+    op.sync = ev.FileSync.init(fd, .{ .only_data = datasync });
+    op.sync.c.callback = fileSyncDone;
+    op.sync.c.userdata = op;
+    sockExtra(fut).comp = &op.sync.c;
+    rt.loop.add(&op.sync.c);
+    return fut;
+}
+
+const SetSizeOp = struct { set: ev.FileSetSize, fut: *c.PyObject };
+
+fn fileTruncateDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *SetSizeOp = @ptrCast(@alignCast(comp.userdata.?));
+    const outcome: OpOutcome = if (op.set.getResult()) |_| .{ .ok = null } else |err| .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.destroy(op);
+}
+
+/// _file_truncate(fd, size) -> Future[None]
+fn loopFileTruncate(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const size = offsetArg(args, 1) orelse return null;
+    const fut = newSockFuture(self_obj) orelse return null;
+    const op = gpa.create(SetSizeOp) catch {
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut);
+    op.set = ev.FileSetSize.init(fd, size);
+    op.set.c.callback = fileTruncateDone;
+    op.set.c.userdata = op;
+    sockExtra(fut).comp = &op.set.c;
+    rt.loop.add(&op.set.c);
+    return fut;
+}
+
+const SizeOp = struct { size: ev.FileSize, fut: *c.PyObject };
+
+fn fileSizeDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *SizeOp = @ptrCast(@alignCast(comp.userdata.?));
+    const outcome: OpOutcome = if (op.size.getResult()) |sz|
+        .{ .ok = c.PyLong_FromUnsignedLongLong(@intCast(sz)) }
+    else |err|
+        .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.destroy(op);
+}
+
+/// _file_size(fd) -> Future[int]
+fn loopFileSize(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fileFdArg(args, 0) orelse return null;
+    const fut = newSockFuture(self_obj) orelse return null;
+    const op = gpa.create(SizeOp) catch {
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut);
+    op.size = ev.FileSize.init(fd);
+    op.size.c.callback = fileSizeDone;
+    op.size.c.userdata = op;
+    sockExtra(fut).comp = &op.size.c;
+    rt.loop.add(&op.size.c);
+    return fut;
+}
+
+// ---------------------------------------------------------------------------
 // Native Transport
 //
 // Implements the asyncio Transport interface directly on ev Net completions:
@@ -1569,14 +2061,7 @@ fn transportAbortInflight(st: *TransportState) void {
 /// Map a zio net error to the matching Python exception CLASS (the OS-portable
 /// semantic category -- no errno needed), instantiated with the error name.
 fn transportMakeError(err: anyerror) ?*c.PyObject {
-    const exc_type: *c.PyObject = switch (err) {
-        error.ConnectionResetByPeer => c.PyExc_ConnectionResetError,
-        error.BrokenPipe => c.PyExc_BrokenPipeError,
-        error.ConnectionRefused => c.PyExc_ConnectionRefusedError,
-        error.ConnectionAborted => c.PyExc_ConnectionAbortedError,
-        error.ConnectionTimedOut => c.PyExc_TimeoutError,
-        else => c.PyExc_OSError,
-    };
+    const exc_type = pyExcTypeForZigError(err);
     const name = @errorName(err);
     const msg = c.PyUnicode_FromStringAndSize(name.ptr, @intCast(name.len)) orelse return null;
     defer c.Py_DecRef(msg);
@@ -2267,6 +2752,15 @@ var loop_methods = [_]c.PyMethodDef{
     .{ .ml_name = "_add_poller", .ml_meth = loopAddPoller, .ml_flags = c.METH_VARARGS, .ml_doc = "_add_poller(fd, event, callback); event 0=read 1=write" },
     .{ .ml_name = "_remove_poller", .ml_meth = loopRemovePoller, .ml_flags = c.METH_VARARGS, .ml_doc = "_remove_poller(fd, event) -> bool" },
     .{ .ml_name = "_wait_pid", .ml_meth = loopWaitPid, .ml_flags = c.METH_VARARGS, .ml_doc = "_wait_pid(pid) -> Future[int returncode]" },
+    .{ .ml_name = "_file_open", .ml_meth = loopFileOpen, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_open(path, flags, mode) -> Future[(fd, pollable)]" },
+    .{ .ml_name = "_file_close", .ml_meth = loopFileClose, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_close(fd) -> Future[None]" },
+    .{ .ml_name = "_file_pread", .ml_meth = loopFilePread, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_pread(fd, size, offset) -> Future[bytes]" },
+    .{ .ml_name = "_file_read", .ml_meth = loopFileRead, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_read(fd, size) -> Future[bytes]" },
+    .{ .ml_name = "_file_pwrite", .ml_meth = loopFilePwrite, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_pwrite(fd, data, offset) -> Future[int]" },
+    .{ .ml_name = "_file_write", .ml_meth = loopFileWrite, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_write(fd, data) -> Future[int]" },
+    .{ .ml_name = "_file_fsync", .ml_meth = loopFileFsync, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_fsync(fd, datasync) -> Future[None]" },
+    .{ .ml_name = "_file_truncate", .ml_meth = loopFileTruncate, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_truncate(fd, size) -> Future[None]" },
+    .{ .ml_name = "_file_size", .ml_meth = loopFileSize, .ml_flags = c.METH_VARARGS, .ml_doc = "_file_size(fd) -> Future[int]" },
     .{ .ml_name = "_make_transport", .ml_meth = loopMakeTransport, .ml_flags = c.METH_VARARGS, .ml_doc = "_make_transport(sock, protocol, extra, server) -> Transport" },
     .{ .ml_name = "run_forever", .ml_meth = loopRunForever, .ml_flags = c.METH_NOARGS, .ml_doc = "Run the event loop until stop() is called." },
     .{ .ml_name = "stop", .ml_meth = loopStop, .ml_flags = c.METH_NOARGS, .ml_doc = "Stop the event loop as soon as the current iteration finishes." },
