@@ -10,6 +10,7 @@ and schedule connection_made / start-reading, and provide the Server.
 from __future__ import annotations
 
 import asyncio
+import errno
 import socket
 
 
@@ -89,22 +90,54 @@ class _Server(asyncio.AbstractServer):
         while True:
             try:
                 conn, _addr = await self._loop.sock_accept(sock)
-            except (asyncio.CancelledError, OSError):
+            except asyncio.CancelledError:
                 return
-            conn.setblocking(False)
-            protocol = self._protocol_factory()
-            self._attach()
-            try:
-                if self._sslcontext is not None:
-                    from ._ssl import make_ssl_transport  # lazy: avoids import cycle
-                    make_ssl_transport(self._loop, conn, protocol, self._sslcontext,
-                                       None, server_side=True, server=self)
-                else:
-                    _new_transport(self._loop, conn, protocol, server=self)
-            except BaseException:
-                self._detach()  # don't strand _active_count / wait_closed()
-                conn.close()
-                raise
+            except OSError as exc:
+                if not self._accept_error_ok(sock, exc):
+                    return  # fatal (e.g. EBADF from close())
+                continue
+            self._handle_conn(conn)
+            # Drain the rest of the backlog without going back to the loop, so a
+            # burst of connections is accepted in one iteration (better p99 at
+            # connection-establishment time).
+            while True:
+                try:
+                    conn, _addr = sock.accept()
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError as exc:
+                    self._accept_error_ok(sock, exc)  # log if transient
+                    break
+                self._handle_conn(conn)
+
+    def _accept_error_ok(self, sock, exc):
+        """True if the accept error is transient (log + keep serving)."""
+        if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS,
+                         errno.ENOMEM, errno.ECONNABORTED):
+            if exc.errno != errno.ECONNABORTED:
+                self._loop.call_exception_handler({
+                    "message": "socket.accept() out of system resource",
+                    "exception": exc,
+                    "socket": sock,
+                })
+            return True
+        return False
+
+    def _handle_conn(self, conn):
+        conn.setblocking(False)
+        protocol = self._protocol_factory()
+        self._attach()
+        try:
+            if self._sslcontext is not None:
+                from ._ssl import make_ssl_transport  # lazy: avoids import cycle
+                make_ssl_transport(self._loop, conn, protocol, self._sslcontext,
+                                   None, server_side=True, server=self)
+            else:
+                _new_transport(self._loop, conn, protocol, server=self)
+        except BaseException:
+            self._detach()  # don't strand _active_count / wait_closed()
+            conn.close()
+            raise
 
     def get_loop(self):
         return self._loop

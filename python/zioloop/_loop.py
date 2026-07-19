@@ -33,6 +33,37 @@ def _fileno(fd):
     return fd if isinstance(fd, int) else fd.fileno()
 
 
+def _numeric_getaddrinfo(host, port, family, type, proto, flags):
+    """Synthesize a getaddrinfo result when host is an IP literal, else None.
+
+    Conservative: only when a concrete socket type and default flags are given
+    (all internal callers do), so we never diverge from libc for the cases that
+    need real resolution (service names, AI_CANONNAME, host=None, ...).
+    """
+    if flags or type == 0:
+        return None
+    if isinstance(host, bytes):
+        try:
+            host = host.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(host, str) or not host:
+        return None
+    try:
+        port_num = int(port) if port is not None else 0
+    except (TypeError, ValueError):
+        return None  # service name -> needs resolution
+    fams = (socket.AF_INET, socket.AF_INET6) if family in (0, socket.AF_UNSPEC) else (family,)
+    for fam in fams:
+        try:
+            socket.inet_pton(fam, host)
+        except OSError:
+            continue
+        sockaddr = (host, port_num) if fam == socket.AF_INET else (host, port_num, 0, 0)
+        return [(fam, type, proto, "", sockaddr)]
+    return None
+
+
 class _NullSelector:
     # We reuse the stdlib's _SelectorDatagramTransport, whose __repr__ probes
     # loop._selector to show read/write state. We don't have a selector, so
@@ -80,6 +111,11 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     # Run the blocking resolver in the executor, like stock asyncio.
 
     async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
+        # Fast path: an IP literal needs no resolution -- skip the thread hop
+        # (the common case for dialing a known address).
+        numeric = _numeric_getaddrinfo(host, port, family, type, proto, flags)
+        if numeric is not None:
+            return numeric
         return await self.run_in_executor(
             None, socket.getaddrinfo, host, port, family, type, proto, flags
         )
@@ -177,6 +213,10 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     def close(self):
         for sig in list(self._signal_handlers):
             self.remove_signal_handler(sig)
+        executor = self._default_executor
+        if executor is not None:
+            self._default_executor = None
+            executor.shutdown(wait=False)  # don't leak the pool on a bare close()
         super().close()
 
     # -- transports: create_connection / create_server ---------------------
@@ -263,7 +303,13 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                     if reuse_address:
                         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     if reuse_port:
+                        if not hasattr(socket, "SO_REUSEPORT"):
+                            raise ValueError("reuse_port not supported by socket module")
                         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    # Disable dualstack so binding both '::' and '0.0.0.0' (what
+                    # AI_PASSIVE returns for host=None) doesn't collide on EADDRINUSE.
+                    if fam == socket.AF_INET6 and hasattr(socket, "IPPROTO_IPV6"):
+                        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                     s.bind(addr)
                     sockets.append(s)
             except OSError:
@@ -305,6 +351,9 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         # running-loop TLS that stock BaseEventLoop.run_forever sets. The hot
         # loop itself is native; we just bracket it here. We also install the
         # async-generator hooks so shutdown_asyncgens() can finalize them.
+        if asyncio.events._get_running_loop() is not None:
+            raise RuntimeError(
+                "Cannot run the event loop while another loop is running")
         old_agen_hooks = sys.get_asyncgen_hooks()
         sys.set_asyncgen_hooks(firstiter=self._asyncgen_firstiter_hook,
                                finalizer=self._asyncgen_finalizer_hook)
@@ -332,7 +381,11 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     # -- run_until_complete ------------------------------------------------
 
     def run_until_complete(self, future):
+        new_task = not asyncio.isfuture(future)
         fut = asyncio.ensure_future(future, loop=self)
+        if new_task:
+            # A wrapper task we own: don't warn if it's dropped when we stop early.
+            fut._log_destroy_pending = False
         fut.add_done_callback(_stop_on_done)
         try:
             self.run_forever()

@@ -1276,6 +1276,7 @@ const TransportState = struct {
     sockobj: ?*c.PyObject, // strong (Python socket)
     extra: ?*c.PyObject, // strong (dict for get_extra_info)
     server: ?*c.PyObject, // strong or null
+    loop_obj: ?*c.PyObject = null, // strong; the Python loop, for call_exception_handler
     fd: osnet.fd_t,
 
     recv: ev.NetRecv = undefined,
@@ -1401,8 +1402,8 @@ fn transportReadDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
         c.Py_DecRef(r);
         // the callback may have paused or closed us; re-check before re-arming.
         if (!st.closing and !st.paused) transportArmRecv(st);
-    } else |_| {
-        transportFatalOsError(st);
+    } else |err| {
+        transportFatalOsError(st, err);
     }
 }
 
@@ -1496,11 +1497,11 @@ fn transportWriteDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
         }
         if (st.eof_written and !st.closing) rawShutdownWrite(st.fd);
         if (st.closing) transportFinishIfIdle(st);
-    } else |_| {
+    } else |err| {
         if (st.closing) {
             transportFinishIfIdle(st);
         } else {
-            transportFatalOsError(st);
+            transportFatalOsError(st, err);
         }
     }
 }
@@ -1565,13 +1566,64 @@ fn transportAbortInflight(st: *TransportState) void {
     transportFinishIfIdle(st); // only fires connection_lost once nothing is in flight
 }
 
-fn transportFatalOsError(st: *TransportState) void {
-    transportAbortInflight(st); // TODO: pass the mapped OSError to connection_lost
+/// Map a zio net error to the matching Python exception CLASS (the OS-portable
+/// semantic category -- no errno needed), instantiated with the error name.
+fn transportMakeError(err: anyerror) ?*c.PyObject {
+    const exc_type: *c.PyObject = switch (err) {
+        error.ConnectionResetByPeer => c.PyExc_ConnectionResetError,
+        error.BrokenPipe => c.PyExc_BrokenPipeError,
+        error.ConnectionRefused => c.PyExc_ConnectionRefusedError,
+        error.ConnectionAborted => c.PyExc_ConnectionAbortedError,
+        error.ConnectionTimedOut => c.PyExc_TimeoutError,
+        else => c.PyExc_OSError,
+    };
+    const name = @errorName(err);
+    const msg = c.PyUnicode_FromStringAndSize(name.ptr, @intCast(name.len)) orelse return null;
+    defer c.Py_DecRef(msg);
+    return c.PyObject_CallFunctionObjArgs(exc_type, msg, @as(?*c.PyObject, null));
+}
+
+/// Tear the connection down on a fatal error, handing exc to connection_lost
+/// (instead of losing it). `report` routes exc to the loop's exception handler
+/// too -- asyncio does this only for non-OSError fatals (a protocol bug), not
+/// for a plain connection reset, which is delivered quietly.
+fn transportReportFatal(st: *TransportState, exc: ?*c.PyObject, msg: [*c]const u8, report: bool) void {
+    if (exc) |e| {
+        if (report) {
+            if (st.loop_obj) |loop| {
+                if (c.PyDict_New()) |dict| {
+                    defer c.Py_DecRef(dict);
+                    if (c.PyUnicode_FromString(msg)) |m| {
+                        _ = c.PyDict_SetItemString(dict, "message", m);
+                        c.Py_DecRef(m);
+                    }
+                    _ = c.PyDict_SetItemString(dict, "exception", e);
+                    _ = c.PyDict_SetItemString(dict, "transport", st.selfobj);
+                    if (st.protocol) |p| _ = c.PyDict_SetItemString(dict, "protocol", p);
+                    const r = c.PyObject_CallMethodOneArg(loop, str_call_exception_handler, dict);
+                    if (r == null) c.PyErr_WriteUnraisable(loop) else c.Py_DecRef(r);
+                } else c.PyErr_Clear();
+            }
+        }
+        if (st.close_exc == null) { // hand it to connection_lost
+            c.Py_IncRef(e);
+            st.close_exc = e;
+        }
+    }
+    transportAbortInflight(st);
+}
+
+fn transportFatalOsError(st: *TransportState, err: anyerror) void {
+    const exc = transportMakeError(err);
+    defer if (exc) |e| c.Py_DecRef(e);
+    transportReportFatal(st, exc, "Fatal error on transport", false); // reset: quiet
 }
 
 fn transportFatalPyErr(st: *TransportState) void {
-    if (c.PyErr_Occurred() != null) c.PyErr_WriteUnraisable(st.protocol);
-    transportAbortInflight(st);
+    // A protocol callback raised: deliver that exception and report the bug.
+    const exc: ?*c.PyObject = if (c.PyErr_Occurred() != null) c.PyErr_GetRaisedException() else null;
+    defer if (exc) |e| c.Py_DecRef(e);
+    transportReportFatal(st, exc, "Fatal error on transport (protocol callback failed)", true);
 }
 
 fn transportDoClose(st: *TransportState) void {
@@ -1615,6 +1667,7 @@ fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
     clearRef(&st.sockobj);
     clearRef(&st.server);
     clearRef(&st.extra);
+    clearRef(&st.loop_obj);
     if (st.recv_buf.len != 0) {
         gpa.free(st.recv_buf);
         st.recv_buf = &.{};
@@ -1637,6 +1690,10 @@ fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
 
 fn transportWrite(self_obj: ?*c.PyObject, data: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const st = tsOf(self_obj) orelse return newNone();
+    if (st.eof_written) {
+        _ = c.PyErr_SetString(c.PyExc_RuntimeError, "Cannot call write() after write_eof()");
+        return null;
+    }
     if (st.closing or st.conn_lost_called) return newNone();
 
     var view: c.Py_buffer = undefined;
@@ -1665,12 +1722,20 @@ fn transportWrite(self_obj: ?*c.PyObject, data: ?*c.PyObject) callconv(.c) ?*c.P
 }
 
 fn transportWritelines(self_obj: ?*c.PyObject, seq: ?*c.PyObject) callconv(.c) ?*c.PyObject {
-    // b"".join(seq), then write. Simple and correct (optimizable later).
-    const empty = c.PyBytes_FromStringAndSize("", 0) orelse return null;
-    defer c.Py_DecRef(empty);
-    const data = c.PyObject_CallMethod(empty, "join", "(O)", seq) orelse return null;
-    defer c.Py_DecRef(data);
-    return transportWrite(self_obj, data);
+    // Pin each buffer as its own iovec (zero-copy scatter), not a joined copy.
+    const fast = c.PySequence_Fast(seq, "writelines() argument must be an iterable of bytes-like objects") orelse return null;
+    defer c.Py_DecRef(fast);
+    const n = c.PySequence_Size(fast);
+    if (n < 0) return null;
+    var i: c.Py_ssize_t = 0;
+    while (i < n) : (i += 1) {
+        const item = c.PySequence_GetItem(fast, i) orelse return null; // new ref
+        const r = transportWrite(self_obj, item);
+        c.Py_DecRef(item);
+        if (r == null) return null;
+        c.Py_DecRef(r);
+    }
+    return newNone();
 }
 
 fn transportWriteEof(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObject {
@@ -1734,6 +1799,12 @@ fn transportIsClosing(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c
     _ = ignored;
     const closing = if (tsOf(self_obj)) |st| st.closing else true;
     return c.PyBool_FromLong(@intFromBool(closing));
+}
+
+fn transportIsReading(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    _ = ignored;
+    const reading = if (tsOf(self_obj)) |st| (!st.paused and !st.closing) else false;
+    return c.PyBool_FromLong(@intFromBool(reading));
 }
 
 fn transportPauseReading(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObject {
@@ -1865,7 +1936,7 @@ fn transportSetProtocol(self_obj: ?*c.PyObject, proto: ?*c.PyObject) callconv(.c
 fn transportTraverse(self_obj: ?*c.PyObject, visit: c.visitproc, arg: ?*anyopaque) callconv(.c) c_int {
     const self: *TransportObject = @ptrCast(@alignCast(self_obj));
     const st = self.st orelse return 0;
-    inline for (.{ st.protocol, st.sockobj, st.extra, st.server }) |ref| {
+    inline for (.{ st.protocol, st.sockobj, st.extra, st.server, st.loop_obj }) |ref| {
         if (ref) |x| {
             const r = visit.?(x, arg);
             if (r != 0) return r;
@@ -1881,6 +1952,7 @@ fn transportClear(self_obj: ?*c.PyObject) callconv(.c) c_int {
         clearRef(&st.sockobj);
         clearRef(&st.extra);
         clearRef(&st.server);
+        clearRef(&st.loop_obj);
     }
     return 0;
 }
@@ -1894,6 +1966,7 @@ fn transportDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
         if (st.sockobj) |s| c.Py_DecRef(s);
         if (st.extra) |e| c.Py_DecRef(e);
         if (st.server) |s| c.Py_DecRef(s);
+        if (st.loop_obj) |l| c.Py_DecRef(l);
         if (st.close_exc) |e| c.Py_DecRef(e);
         if (st.recv_buf.len != 0) gpa.free(st.recv_buf);
         // If connection_lost never ran, write pins may still be held.
@@ -1921,6 +1994,7 @@ var transport_methods = [_]c.PyMethodDef{
     .{ .ml_name = "abort", .ml_meth = transportAbort, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "_force_close", .ml_meth = transportForceClose, .ml_flags = c.METH_O, .ml_doc = null },
     .{ .ml_name = "is_closing", .ml_meth = transportIsClosing, .ml_flags = c.METH_NOARGS, .ml_doc = null },
+    .{ .ml_name = "is_reading", .ml_meth = transportIsReading, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "pause_reading", .ml_meth = transportPauseReading, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "resume_reading", .ml_meth = transportResumeReading, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "_start_reading", .ml_meth = transportStartReading, .ml_flags = c.METH_NOARGS, .ml_doc = null },
@@ -1994,6 +2068,8 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
         .recv_buf = buf,
     };
     self.st = st;
+    c.Py_IncRef(self_obj.?); // loop stays alive while the transport does
+    st.loop_obj = self_obj;
     transportLink(st); // track for close() drain
     transportDetectBuffered(st);
     return obj;
@@ -2057,7 +2133,8 @@ fn loopRunForever(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
         return null;
     }
     rt.running = true;
-    rt.stopping = false;
+    // Do NOT reset rt.stopping here: a stop() issued before run_forever must be
+    // honored (asyncio contract), not erased. It's reset on exit below.
 
     // One iteration mirrors asyncio's _run_once: poll, run the I/O completions,
     // then run the ready queue -- INCLUDING callbacks the completions just
@@ -2111,6 +2188,7 @@ fn loopRunForever(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
     }
 
     rt.running = false;
+    rt.stopping = false; // clear for a subsequent run_forever
     return newNone();
 }
 
