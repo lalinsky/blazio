@@ -32,6 +32,14 @@ def _fileno(fd):
     return fd if isinstance(fd, int) else fd.fileno()
 
 
+class _NullSelector:
+    # We reuse the stdlib's _SelectorDatagramTransport, whose __repr__ probes
+    # loop._selector to show read/write state. We don't have a selector, so
+    # report "nothing registered".
+    def get_key(self, fd):
+        raise KeyError(fd)
+
+
 def _bind(callback, args):
     return callback if not args else functools.partial(callback, *args)
 
@@ -43,6 +51,8 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         self._task_factory = None
         self._default_executor = None
         self._signal_handlers = {}  # signum -> (callback, args)
+        self._transports = {}       # fd -> transport, for reused _SelectorTransport
+        self._selector = _NullSelector()  # _SelectorDatagramTransport.__repr__ probes it
         self._signal_ssock = None   # read end; a persistent sock_recv drains it
         self._signal_csock = None   # write end; set_wakeup_fd target
         self._signal_reader = None  # the reader task
@@ -499,6 +509,95 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         except Exception:
             returncode = 255
         transp._process_exited(returncode)
+
+    # -- datagrams (UDP) ---------------------------------------------------
+    # The datagram transport is the stdlib's _SelectorDatagramTransport, which
+    # runs on add_reader/add_writer + sock.recvfrom/sendto.
+
+    def _make_datagram_transport(self, sock, protocol, address=None, waiter=None, extra=None):
+        from asyncio.selector_events import _SelectorDatagramTransport
+        return _SelectorDatagramTransport(self, sock, protocol, address, waiter, extra)
+
+    async def create_datagram_endpoint(self, protocol_factory, local_addr=None,
+                                       remote_addr=None, *, family=0, proto=0,
+                                       flags=0, reuse_port=None,
+                                       allow_broadcast=None, sock=None):
+        if sock is not None:
+            if sock.type == socket.SOCK_STREAM:
+                raise ValueError(f"A datagram socket was expected, got {sock!r}")
+            if (local_addr or remote_addr or family or proto or flags
+                    or reuse_port or allow_broadcast):
+                raise ValueError("socket modifier keyword arguments can not be "
+                                 "used when sock is specified")
+            sock.setblocking(False)
+            r_addr = None
+        else:
+            if hasattr(socket, "AF_UNIX") and family == socket.AF_UNIX:
+                raise NotImplementedError("AF_UNIX datagram endpoints are not supported")
+            if not (local_addr or remote_addr):
+                if family == 0:
+                    raise ValueError("unexpected address family")
+                addr_pairs_info = (((family, proto), (None, None)),)
+            else:
+                addr_infos = {}  # (family, proto) -> [local, remote]
+                for idx, addr in ((0, local_addr), (1, remote_addr)):
+                    if addr is not None:
+                        if not (isinstance(addr, tuple) and len(addr) == 2):
+                            raise TypeError("2-tuple is expected")
+                        infos = await self.getaddrinfo(
+                            addr[0], addr[1], family=family,
+                            type=socket.SOCK_DGRAM, proto=proto, flags=flags)
+                        if not infos:
+                            raise OSError("getaddrinfo() returned empty list")
+                        for fam, _, pro, _, address in infos:
+                            addr_infos.setdefault((fam, pro), [None, None])[idx] = address
+                addr_pairs_info = [
+                    (key, pair) for key, pair in addr_infos.items()
+                    if not ((local_addr and pair[0] is None)
+                            or (remote_addr and pair[1] is None))
+                ]
+                if not addr_pairs_info:
+                    raise ValueError("can not get address information")
+
+            exceptions = []
+            for (family, proto), (local_address, remote_address) in addr_pairs_info:
+                sock = None
+                r_addr = None
+                try:
+                    sock = socket.socket(family=family, type=socket.SOCK_DGRAM, proto=proto)
+                    if reuse_port:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    if allow_broadcast:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    sock.setblocking(False)
+                    if local_addr:
+                        sock.bind(local_address)
+                    if remote_addr:
+                        if not allow_broadcast:
+                            sock.connect(remote_address)  # UDP connect is immediate
+                        r_addr = remote_address
+                except OSError as exc:
+                    if sock is not None:
+                        sock.close()
+                    exceptions.append(exc)
+                except BaseException:
+                    if sock is not None:
+                        sock.close()
+                    raise
+                else:
+                    break
+            else:
+                raise exceptions[0]
+
+        protocol = protocol_factory()
+        waiter = self.create_future()
+        transport = self._make_datagram_transport(sock, protocol, r_addr, waiter)
+        try:
+            await waiter
+        except BaseException:
+            transport.close()
+            raise
+        return transport, protocol
 
     # -- shutdown hooks (asyncio.run teardown) ----------------------------
 
