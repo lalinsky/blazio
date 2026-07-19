@@ -1261,8 +1261,8 @@ var str_detach: ?*c.PyObject = null;
 var str_fileno: ?*c.PyObject = null;
 
 const read_size: usize = 64 * 1024;
-const write_high_water: usize = 64 * 1024;
-const write_low_water: usize = 16 * 1024;
+const default_high_water: usize = 64 * 1024;
+const default_low_water: usize = 16 * 1024;
 
 const TransportState = struct {
     selfobj: *c.PyObject, // the owning TransportObject (borrowed; ref'd per op)
@@ -1285,6 +1285,8 @@ const TransportState = struct {
     send_iov: std.ArrayListUnmanaged(iovec_const) = .empty, // in-flight NetSend snapshot
     send_pin: std.ArrayListUnmanaged(c.Py_buffer) = .empty,
     buffered: usize = 0, // total unsent bytes, for flow control
+    high_water: usize = default_high_water, // pause_writing above this
+    low_water: usize = default_low_water, // resume_writing at/below this
     sending: bool = false,
     flush_next: ?*TransportState = null, // next in rt.flush_head
     flush_queued: bool = false,
@@ -1479,14 +1481,14 @@ fn transportFlushAll(rt: *Runtime) void {
 }
 
 fn transportMaybePause(st: *TransportState) void {
-    if (!st.protocol_paused and st.buffered > write_high_water) {
+    if (!st.protocol_paused and st.buffered > st.high_water) {
         st.protocol_paused = true;
         callProtoNoArgs(st, str_pause_writing);
     }
 }
 
 fn transportMaybeResume(st: *TransportState) void {
-    if (st.protocol_paused and st.buffered <= write_low_water) {
+    if (st.protocol_paused and st.buffered <= st.low_water) {
         st.protocol_paused = false;
         callProtoNoArgs(st, str_resume_writing);
     }
@@ -1732,6 +1734,53 @@ fn transportGetWriteBufferSize(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) ca
     return c.PyLong_FromSize_t(size);
 }
 
+fn transportGetWriteBufferLimits(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    _ = ignored;
+    const st = tsOf(self_obj) orelse return c.Py_BuildValue("(nn)", @as(c_long, 0), @as(c_long, 0));
+    return c.Py_BuildValue("(nn)", @as(c_long, @intCast(st.low_water)), @as(c_long, @intCast(st.high_water)));
+}
+
+/// set_write_buffer_limits(high=None, low=None): tune the pause/resume_writing
+/// water marks. Derives defaults exactly like asyncio's FlowControlMixin.
+fn transportSetWriteBufferLimits(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwargs: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const st = tsOf(self_obj) orelse return newNone();
+    var high_obj: ?*c.PyObject = borrowNone();
+    var low_obj: ?*c.PyObject = borrowNone();
+    if (args) |a| {
+        const n = c.PyTuple_Size(a);
+        if (n >= 1) high_obj = c.PyTuple_GetItem(a, 0);
+        if (n >= 2) low_obj = c.PyTuple_GetItem(a, 1);
+    }
+    if (kwargs) |kw| {
+        if (c.PyDict_GetItemString(kw, "high")) |v| high_obj = v;
+        if (c.PyDict_GetItemString(kw, "low")) |v| low_obj = v;
+    }
+
+    const none = borrowNone();
+    var high: c_longlong = 0;
+    var low: c_longlong = 0;
+    const has_high = high_obj != none;
+    const has_low = low_obj != none;
+    if (has_high) {
+        high = c.PyLong_AsLongLong(high_obj);
+        if (high == -1 and c.PyErr_Occurred() != null) return null;
+    }
+    if (has_low) {
+        low = c.PyLong_AsLongLong(low_obj);
+        if (low == -1 and c.PyErr_Occurred() != null) return null;
+    }
+    if (!has_high) high = if (has_low) 4 * low else @intCast(default_high_water);
+    if (!has_low) low = @divTrunc(high, 4);
+    if (!(high >= low and low >= 0)) {
+        _ = c.PyErr_Format(c.PyExc_ValueError, "high (%lld) must be >= low (%lld) must be >= 0", high, low);
+        return null;
+    }
+    st.high_water = @intCast(high);
+    st.low_water = @intCast(low);
+    transportMaybePause(st); // lowering high may already warrant a pause
+    return newNone();
+}
+
 fn transportGetProtocol(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     _ = ignored;
     if (tsOf(self_obj)) |st| {
@@ -1820,6 +1869,8 @@ var transport_methods = [_]c.PyMethodDef{
     .{ .ml_name = "_start_reading", .ml_meth = transportStartReading, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "get_extra_info", .ml_meth = transportGetExtraInfo, .ml_flags = c.METH_VARARGS, .ml_doc = null },
     .{ .ml_name = "get_write_buffer_size", .ml_meth = transportGetWriteBufferSize, .ml_flags = c.METH_NOARGS, .ml_doc = null },
+    .{ .ml_name = "get_write_buffer_limits", .ml_meth = transportGetWriteBufferLimits, .ml_flags = c.METH_NOARGS, .ml_doc = null },
+    .{ .ml_name = "set_write_buffer_limits", .ml_meth = @ptrCast(&transportSetWriteBufferLimits), .ml_flags = c.METH_VARARGS | c.METH_KEYWORDS, .ml_doc = null },
     .{ .ml_name = "get_protocol", .ml_meth = transportGetProtocol, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "set_protocol", .ml_meth = transportSetProtocol, .ml_flags = c.METH_O, .ml_doc = null },
     .{ .ml_name = null, .ml_meth = null, .ml_flags = 0, .ml_doc = null },
