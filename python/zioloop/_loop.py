@@ -13,6 +13,7 @@ import concurrent.futures
 import functools
 import os
 import socket
+import subprocess
 import sys
 import traceback
 
@@ -355,17 +356,30 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     # readiness and re-arms, giving level-triggered semantics. The Python layer
     # just binds *args and picks the direction (0 = read, 1 = write).
 
+    # Private variants (int fd, no coercion) used by the pipe transports.
+    def _add_reader(self, fd, callback, *args):
+        self._add_poller(fd, 0, _bind(callback, args))
+
+    def _remove_reader(self, fd):
+        return self._remove_poller(fd, 0)
+
+    def _add_writer(self, fd, callback, *args):
+        self._add_poller(fd, 1, _bind(callback, args))
+
+    def _remove_writer(self, fd):
+        return self._remove_poller(fd, 1)
+
     def add_reader(self, fd, callback, *args):
-        self._add_poller(_fileno(fd), 0, _bind(callback, args))
+        self._add_reader(_fileno(fd), callback, *args)
 
     def remove_reader(self, fd):
-        return self._remove_poller(_fileno(fd), 0)
+        return self._remove_reader(_fileno(fd))
 
     def add_writer(self, fd, callback, *args):
-        self._add_poller(_fileno(fd), 1, _bind(callback, args))
+        self._add_writer(_fileno(fd), callback, *args)
 
     def remove_writer(self, fd):
-        return self._remove_poller(_fileno(fd), 1)
+        return self._remove_writer(_fileno(fd))
 
     async def sock_sendfile(self, sock, file, offset=0, count=None, *, fallback=True):
         self._check_sendfile_params(sock, file, offset, count)
@@ -388,6 +402,103 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                 raise ValueError(f"count must be a positive integer (got {count!r})")
         if offset < 0:
             raise ValueError(f"offset must be a non-negative integer (got {offset!r})")
+
+    # -- pipes and subprocesses --------------------------------------------
+    # Pipe transports are stdlib asyncio's Unix ones, which run entirely on
+    # add_reader/add_writer (above). Child reaping uses the native ProcessWait
+    # (io_uring waitid) instead of a SIGCHLD child watcher.
+
+    def _make_read_pipe_transport(self, pipe, protocol, waiter=None, extra=None):
+        from asyncio.unix_events import _UnixReadPipeTransport
+        return _UnixReadPipeTransport(self, pipe, protocol, waiter, extra)
+
+    def _make_write_pipe_transport(self, pipe, protocol, waiter=None, extra=None):
+        from asyncio.unix_events import _UnixWritePipeTransport
+        return _UnixWritePipeTransport(self, pipe, protocol, waiter, extra)
+
+    async def connect_read_pipe(self, protocol_factory, pipe):
+        protocol = protocol_factory()
+        waiter = self.create_future()
+        transport = self._make_read_pipe_transport(pipe, protocol, waiter)
+        try:
+            await waiter
+        except BaseException:
+            transport.close()
+            raise
+        return transport, protocol
+
+    async def connect_write_pipe(self, protocol_factory, pipe):
+        protocol = protocol_factory()
+        waiter = self.create_future()
+        transport = self._make_write_pipe_transport(pipe, protocol, waiter)
+        try:
+            await waiter
+        except BaseException:
+            transport.close()
+            raise
+        return transport, protocol
+
+    async def subprocess_shell(self, protocol_factory, cmd, *,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, universal_newlines=False,
+                               shell=True, bufsize=0, encoding=None, errors=None,
+                               text=None, **kwargs):
+        if not isinstance(cmd, (bytes, str)):
+            raise ValueError("cmd must be a string")
+        if universal_newlines or text or encoding is not None or errors is not None:
+            raise ValueError("text mode is not supported")
+        if not shell:
+            raise ValueError("shell must be True")
+        if bufsize != 0:
+            raise ValueError("bufsize must be 0")
+        protocol = protocol_factory()
+        transport = await self._make_subprocess_transport(
+            protocol, cmd, True, stdin, stdout, stderr, bufsize, **kwargs)
+        return transport, protocol
+
+    async def subprocess_exec(self, protocol_factory, program, *args,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=False,
+                              shell=False, bufsize=0, encoding=None, errors=None,
+                              text=None, **kwargs):
+        if universal_newlines or text or encoding is not None or errors is not None:
+            raise ValueError("text mode is not supported")
+        if shell:
+            raise ValueError("shell must be False")
+        if bufsize != 0:
+            raise ValueError("bufsize must be 0")
+        protocol = protocol_factory()
+        transport = await self._make_subprocess_transport(
+            protocol, (program, *args), False, stdin, stdout, stderr, bufsize, **kwargs)
+        return transport, protocol
+
+    async def _make_subprocess_transport(self, protocol, args, shell, stdin,
+                                         stdout, stderr, bufsize, extra=None, **kwargs):
+        from asyncio.unix_events import _UnixSubprocessTransport
+        waiter = self.create_future()
+        transp = _UnixSubprocessTransport(
+            self, protocol, args, shell, stdin, stdout, stderr, bufsize,
+            waiter=waiter, extra=extra, **kwargs)
+        # Reap the child with the native waitid completion rather than a SIGCHLD
+        # child watcher; _process_exited copies the status into the Popen so it
+        # never waitpid()s itself.
+        self.create_task(self._reap_process(transp))
+        try:
+            await waiter
+        except (SystemExit, KeyboardInterrupt):
+            raise
+        except BaseException:
+            transp.close()
+            await transp._wait()
+            raise
+        return transp
+
+    async def _reap_process(self, transp):
+        try:
+            returncode = await self._wait_pid(transp.get_pid())
+        except Exception:
+            returncode = 255
+        transp._process_exited(returncode)
 
     # -- shutdown hooks (asyncio.run teardown) ----------------------------
 

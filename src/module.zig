@@ -987,6 +987,50 @@ fn loopSockSendfile(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c
     return fut;
 }
 
+// -- wait_pid (subprocess reaping) -------------------------------------------
+
+const WaitOp = struct {
+    wait: ev.ProcessWait,
+    fut: *c.PyObject,
+    rt: *Runtime,
+};
+
+fn waitDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *WaitOp = @ptrCast(@alignCast(comp.userdata.?));
+    const outcome: OpOutcome = if (comp.cast(ev.ProcessWait).getResult()) |status| blk: {
+        // asyncio's returncode: negative signal number, else the exit code.
+        const rc: c_long = if (status.signal) |s| -@as(c_long, s) else status.code;
+        break :blk .{ .ok = c.PyLong_FromLong(rc) };
+    } else |err| .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.destroy(op);
+}
+
+/// _wait_pid(pid) -> Future[int returncode]. waitid(WEXITED) reaps the child,
+/// so this replaces a SIGCHLD child watcher.
+fn loopWaitPid(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const pid_l = c.PyLong_AsLong(c.PyTuple_GetItem(args, 0) orelse return null);
+    if (pid_l == -1 and c.PyErr_Occurred() != null) return null;
+
+    const fut = newSockFuture(self_obj) orelse return null;
+    const op = gpa.create(WaitOp) catch {
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut); // op's ref
+    op.rt = rt;
+    op.wait = ev.ProcessWait.init(@intCast(pid_l));
+    op.wait.c.callback = waitDone;
+    op.wait.c.userdata = op;
+    sockExtra(fut).comp = &op.wait.c; // arm cancellation before submitting
+    rt.loop.add(&op.wait.c);
+    return fut;
+}
+
 // -- sendall -----------------------------------------------------------------
 
 const SendOp = struct {
@@ -2000,6 +2044,7 @@ var loop_methods = [_]c.PyMethodDef{
     .{ .ml_name = "_sock_sendfile", .ml_meth = loopSockSendfile, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_sendfile(sock_fd, file_fd, offset, count) -> Future[int]" },
     .{ .ml_name = "_add_poller", .ml_meth = loopAddPoller, .ml_flags = c.METH_VARARGS, .ml_doc = "_add_poller(fd, event, callback); event 0=read 1=write" },
     .{ .ml_name = "_remove_poller", .ml_meth = loopRemovePoller, .ml_flags = c.METH_VARARGS, .ml_doc = "_remove_poller(fd, event) -> bool" },
+    .{ .ml_name = "_wait_pid", .ml_meth = loopWaitPid, .ml_flags = c.METH_VARARGS, .ml_doc = "_wait_pid(pid) -> Future[int returncode]" },
     .{ .ml_name = "_make_transport", .ml_meth = loopMakeTransport, .ml_flags = c.METH_VARARGS, .ml_doc = "_make_transport(sock, protocol, extra, server) -> Transport" },
     .{ .ml_name = "run_forever", .ml_meth = loopRunForever, .ml_flags = c.METH_NOARGS, .ml_doc = "Run the event loop until stop() is called." },
     .{ .ml_name = "stop", .ml_meth = loopStop, .ml_flags = c.METH_NOARGS, .ml_doc = "Stop the event loop as soon as the current iteration finishes." },
