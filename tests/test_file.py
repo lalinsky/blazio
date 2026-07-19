@@ -2,6 +2,7 @@
 binary, seekable + streaming) over the loop's _file_* completions."""
 
 import asyncio
+import io
 import os
 import tempfile
 
@@ -143,6 +144,29 @@ def test_seek_not_allowed_on_pipe():
                 await f.seek(0)
             assert await f.readline() == b"hello\n"
             assert await f.read() == b"world\n"
+
+    _run(run)
+
+
+def test_text_readline_honors_size(tmpfile):
+    async def run():
+        async with zioloop.open(tmpfile, "w") as f:
+            await f.write("abcdefghij\nsecond\n")
+        async with zioloop.open(tmpfile, "r") as f:
+            assert await f.readline(4) == "abcd"   # cut before the newline
+            assert await f.readline() == "efghij\n"  # rest of the line
+
+    _run(run)
+
+
+def test_tell_raises_on_pipe():
+    async def run():
+        r, w = os.pipe()
+        os.write(w, b"x")
+        os.close(w)
+        async with zioloop.open(r, "rb") as f:
+            with pytest.raises(io.UnsupportedOperation):
+                await f.tell()
 
     _run(run)
 

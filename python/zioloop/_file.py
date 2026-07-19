@@ -254,10 +254,14 @@ class _AsyncFileIO:
         return self._pos
 
     async def tell(self):
+        if not self._seekable:
+            raise io.UnsupportedOperation("tell")
         return self._pos - len(self._rbuf)
 
     async def truncate(self, size=None):
         self._check_writable()
+        if not self._seekable:
+            raise io.UnsupportedOperation("truncate")
         await self.flush()
         if size is None:
             size = await self.tell()
@@ -345,19 +349,27 @@ class _AsyncTextFile:
 
     async def readline(self, size=-1):
         parts = []
+        total = 0
         while True:
             nl = self._cbuf.find("\n")
             if nl >= 0:
-                line, self._cbuf = self._cbuf[: nl + 1], self._cbuf[nl + 1:]
+                end = nl + 1
+                if size is not None and 0 <= size < total + end:
+                    end = size - total
+                line, self._cbuf = self._cbuf[:end], self._cbuf[end:]
                 parts.append(line)
                 return "".join(parts)
+            if size is not None and 0 <= size <= total + len(self._cbuf):
+                cut = size - total
+                parts.append(self._cbuf[:cut])
+                self._cbuf = self._cbuf[cut:]
+                return "".join(parts)
             parts.append(self._cbuf)
+            total += len(self._cbuf)
             self._cbuf = ""
             chunk = await self._bin.read(_CHUNK)
             self._cbuf = self._decoder.decode(chunk, not chunk)
-            if not chunk:
-                parts.append(self._cbuf)
-                self._cbuf = ""
+            if not chunk and not self._cbuf:
                 return "".join(parts)
 
     async def readlines(self, hint=-1):

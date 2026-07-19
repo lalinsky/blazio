@@ -817,6 +817,15 @@ fn finishSockOp(fut: *c.PyObject, outcome: OpOutcome) bool {
     return true;
 }
 
+/// Wrap a freshly-built Python value as an outcome: null means the constructor
+/// failed (e.g. MemoryError), so clear the pending error and deliver it as one,
+/// rather than resolving the future to None with a dangling exception set.
+fn okOrOom(value: ?*c.PyObject) OpOutcome {
+    if (value) |v| return .{ .ok = v };
+    c.PyErr_Clear();
+    return .{ .err = error.OutOfMemory };
+}
+
 // -- recv --------------------------------------------------------------------
 
 const RecvOp = struct {
@@ -1353,11 +1362,7 @@ fn fileOpenDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     _ = loop_ptr;
     const op: *OpenOp = @ptrCast(@alignCast(comp.userdata.?));
     const res = if (op.create) op.u.create.getResult() else op.u.open.getResult();
-    const outcome: OpOutcome = if (res) |r| blk: {
-        if (buildOpenTuple(r)) |t| break :blk .{ .ok = t };
-        c.PyErr_Clear();
-        break :blk .{ .err = error.OutOfMemory };
-    } else |err| .{ .err = err };
+    const outcome: OpOutcome = if (res) |r| okOrOom(buildOpenTuple(r)) else |err| .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
     c.Py_DecRef(op.fut);
     gpa.free(op.path);
@@ -1461,7 +1466,7 @@ fn fileReadDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     const op: *ReadOp = @ptrCast(@alignCast(comp.userdata.?));
     const res = if (op.streaming) op.u.stream.getResult() else op.u.pos.getResult();
     const outcome: OpOutcome = if (res) |n|
-        .{ .ok = c.PyBytes_FromStringAndSize(op.buf.ptr, @intCast(n)) }
+        okOrOom(c.PyBytes_FromStringAndSize(op.buf.ptr, @intCast(n)))
     else |err|
         .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
@@ -1579,7 +1584,7 @@ fn fileWriteDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
                 writeArm(op); // short write: send the rest
                 break :blk .{ .pending = {} };
             }
-            break :blk .{ .ok = c.PyLong_FromSize_t(op.written) };
+            break :blk okOrOom(c.PyLong_FromSize_t(op.written));
         } else |err| break :blk .{ .err = err };
     };
     if (finishSockOp(op.fut, outcome)) fileWriteFinish(op);
@@ -1705,7 +1710,7 @@ fn fileSizeDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     _ = loop_ptr;
     const op: *SizeOp = @ptrCast(@alignCast(comp.userdata.?));
     const outcome: OpOutcome = if (op.size.getResult()) |sz|
-        .{ .ok = c.PyLong_FromUnsignedLongLong(@intCast(sz)) }
+        okOrOom(c.PyLong_FromUnsignedLongLong(@intCast(sz)))
     else |err|
         .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
