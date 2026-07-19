@@ -60,6 +60,8 @@ const Runtime = struct {
     /// Transports with buffered writes, flushed once at the end of each
     /// run_forever iteration so a response's writes coalesce into one send.
     flush_head: ?*TransportState = null,
+    /// Persistent add_reader/add_writer watchers, keyed by (fd, direction).
+    pollers: std.AutoHashMapUnmanaged(u64, *PollOp) = .empty,
 };
 
 const LoopObject = extern struct {
@@ -361,6 +363,10 @@ fn closeRuntime(self: *LoopObject) void {
     // Drop any handles still queued.
     for (rt.ready.items[rt.ready_head..]) |h| c.Py_DecRef(h);
     rt.ready.deinit(gpa);
+    // Free readiness watchers and their callback refs.
+    var poll_it = rt.pollers.valueIterator();
+    while (poll_it.next()) |op| pollOpFree(op.*);
+    rt.pollers.deinit(gpa);
     // In-flight sock ops and armed transports are not reaped here: their op
     // structs, Future refs, and pinned buffers leak. Like stdlib asyncio,
     // close() expects transports closed and pending ops settled first; a clean
@@ -814,6 +820,103 @@ fn loopSockRecv(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyO
     sockExtra(fut).comp = &op.recv.c; // arm cancellation before submitting
     rt.loop.add(&op.recv.c);
     return fut;
+}
+
+// -- poll (add_reader / add_writer) ------------------------------------------
+
+// A persistent readiness watcher. NetPoll fires once per readiness edge; its
+// callback (dispatched GIL-held) invokes the Python callback and re-arms, for
+// level-triggered add_reader/add_writer semantics. Kept in rt.pollers keyed by
+// (fd, direction) so remove_reader/writer can cancel it.
+const PollOp = struct {
+    poll: ev.NetPoll = undefined,
+    callback: *c.PyObject, // strong; the (already arg-bound) Python callable
+    rt: *Runtime,
+    fd: osnet.fd_t,
+    event: ev.NetPoll.Event,
+    key: u64,
+    removed: bool = false,
+};
+
+fn pollKey(fd: osnet.fd_t, is_write: bool) u64 {
+    return (@as(u64, @intCast(fd)) << 1) | @intFromBool(is_write);
+}
+
+fn pollOpFree(op: *PollOp) void {
+    c.Py_DecRef(op.callback);
+    gpa.destroy(op);
+}
+
+fn pollArm(op: *PollOp) void {
+    op.poll = ev.NetPoll.init(op.fd, op.event);
+    op.poll.c.callback = pollDone;
+    op.poll.c.userdata = op;
+    op.rt.loop.add(&op.poll.c);
+}
+
+fn pollDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *PollOp = @ptrCast(@alignCast(comp.userdata.?));
+    if (op.removed) { // remove_reader/writer already unlinked it
+        pollOpFree(op);
+        return;
+    }
+    if (op.poll.getResult()) |_| {
+        const r = c.PyObject_CallNoArgs(op.callback);
+        if (r == null) c.PyErr_WriteUnraisable(op.callback) else c.Py_DecRef(r);
+        // The callback may have removed (or replaced) this watcher.
+        if (op.removed) pollOpFree(op) else pollArm(op);
+    } else |_| {
+        // fd closed or poll error: drop the watcher.
+        _ = op.rt.pollers.remove(op.key);
+        pollOpFree(op);
+    }
+}
+
+/// _add_poller(fd, event, callback): event 0 = readable, 1 = writable. Replaces
+/// any existing watcher for (fd, event). callback is called with no args (the
+/// Python layer binds *args).
+fn loopAddPoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const fd = fdArg(args, 0) orelse return null;
+    const event_i = c.PyLong_AsLong(c.PyTuple_GetItem(args, 1) orelse return null);
+    if (event_i == -1 and c.PyErr_Occurred() != null) return null;
+    const callback = c.PyTuple_GetItem(args, 2) orelse return null;
+    const is_write = event_i != 0;
+    const key = pollKey(fd, is_write);
+
+    if (rt.pollers.fetchRemove(key)) |kv| {
+        kv.value.removed = true;
+        rt.loop.cancel(&kv.value.poll.c); // pollDone frees it
+    }
+    const op = gpa.create(PollOp) catch return c.PyErr_NoMemory();
+    rt.pollers.put(gpa, key, op) catch {
+        gpa.destroy(op);
+        return c.PyErr_NoMemory();
+    };
+    c.Py_IncRef(callback);
+    op.* = .{
+        .callback = callback,
+        .rt = rt,
+        .fd = fd,
+        .event = if (is_write) .send else .recv,
+        .key = key,
+    };
+    pollArm(op);
+    return newNone();
+}
+
+/// _remove_poller(fd, event) -> bool.
+fn loopRemovePoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return c.PyBool_FromLong(0);
+    const fd = fdArg(args, 0) orelse return null;
+    const event_i = c.PyLong_AsLong(c.PyTuple_GetItem(args, 1) orelse return null);
+    if (event_i == -1 and c.PyErr_Occurred() != null) return null;
+    const kv = rt.pollers.fetchRemove(pollKey(fd, event_i != 0)) orelse
+        return c.PyBool_FromLong(0);
+    kv.value.removed = true;
+    rt.loop.cancel(&kv.value.poll.c); // pollDone frees it
+    return c.PyBool_FromLong(1);
 }
 
 // -- sendfile ----------------------------------------------------------------
@@ -1895,6 +1998,8 @@ var loop_methods = [_]c.PyMethodDef{
     .{ .ml_name = "_sock_connect", .ml_meth = loopSockConnect, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_connect(fd, host, port) -> Future[None]" },
     .{ .ml_name = "_sock_accept", .ml_meth = loopSockAccept, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_accept(fd) -> Future[int]" },
     .{ .ml_name = "_sock_sendfile", .ml_meth = loopSockSendfile, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_sendfile(sock_fd, file_fd, offset, count) -> Future[int]" },
+    .{ .ml_name = "_add_poller", .ml_meth = loopAddPoller, .ml_flags = c.METH_VARARGS, .ml_doc = "_add_poller(fd, event, callback); event 0=read 1=write" },
+    .{ .ml_name = "_remove_poller", .ml_meth = loopRemovePoller, .ml_flags = c.METH_VARARGS, .ml_doc = "_remove_poller(fd, event) -> bool" },
     .{ .ml_name = "_make_transport", .ml_meth = loopMakeTransport, .ml_flags = c.METH_VARARGS, .ml_doc = "_make_transport(sock, protocol, extra, server) -> Transport" },
     .{ .ml_name = "run_forever", .ml_meth = loopRunForever, .ml_flags = c.METH_NOARGS, .ml_doc = "Run the event loop until stop() is called." },
     .{ .ml_name = "stop", .ml_meth = loopStop, .ml_flags = c.METH_NOARGS, .ml_doc = "Stop the event loop as soon as the current iteration finishes." },

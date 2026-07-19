@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import os
 import socket
 import sys
@@ -24,6 +25,14 @@ def _signal_noop(signum, frame):
     # CPython runs this so the signal's wakeup byte is written; the reader loop
     # does the real dispatch.
     pass
+
+
+def _fileno(fd):
+    return fd if isinstance(fd, int) else fd.fileno()
+
+
+def _bind(callback, args):
+    return callback if not args else functools.partial(callback, *args)
 
 
 class EventLoop(_Loop, asyncio.AbstractEventLoop):
@@ -340,6 +349,23 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         except OSError:
             peer = None
         return conn, peer
+
+    # -- readiness (add_reader / add_writer) -------------------------------
+    # Each is a persistent native NetPoll watcher: it fires the callback on
+    # readiness and re-arms, giving level-triggered semantics. The Python layer
+    # just binds *args and picks the direction (0 = read, 1 = write).
+
+    def add_reader(self, fd, callback, *args):
+        self._add_poller(_fileno(fd), 0, _bind(callback, args))
+
+    def remove_reader(self, fd):
+        return self._remove_poller(_fileno(fd), 0)
+
+    def add_writer(self, fd, callback, *args):
+        self._add_poller(_fileno(fd), 1, _bind(callback, args))
+
+    def remove_writer(self, fd):
+        return self._remove_poller(_fileno(fd), 1)
 
     async def sock_sendfile(self, sock, file, offset=0, count=None, *, fallback=True):
         self._check_sendfile_params(sock, file, offset, count)
