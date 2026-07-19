@@ -1,0 +1,160 @@
+"""Wiring for the native (Zig) Transport plus the Server object.
+
+The transport itself (`_zioloop.Transport`) lives in the extension: it drives a
+read loop with ev NetRecv completions (delivering protocol.data_received
+straight from the completion, no per-read coroutine) and a write loop with
+NetSend + a synchronous-send fast path. Here we just build the extra-info dict
+and schedule connection_made / start-reading, and provide the Server.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+
+
+def _safe(fn):
+    try:
+        return fn()
+    except OSError:
+        return None
+
+
+def _set_nodelay(sock):
+    # Disable Nagle on TCP sockets, like uvloop does. Without this a server that
+    # writes headers and body as separate sends stalls ~40ms on the peer's
+    # delayed ACK (e.g. uvicorn's two-write response path). We match uvloop and
+    # set it on any AF_INET/AF_INET6 stream socket -- we deliberately do NOT
+    # gate on sock.proto == IPPROTO_TCP, because accepted sockets report
+    # proto == 0, which is exactly why plain asyncio fails to set nodelay here.
+    if (sock.family in (socket.AF_INET, socket.AF_INET6)
+            and sock.type == socket.SOCK_STREAM):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+def _new_transport(loop, sock, protocol, waiter=None, server=None):
+    _set_nodelay(sock)
+    extra = {
+        "socket": sock,
+        "sockname": _safe(sock.getsockname),
+        "peername": _safe(sock.getpeername),
+    }
+    transport = loop._make_transport(sock, protocol, extra, server)
+    loop.call_soon(protocol.connection_made, transport)
+    loop.call_soon(transport._start_reading)
+    if waiter is not None:
+        loop.call_soon(_set_result_unless_cancelled, waiter, None)
+    return transport
+
+
+def _set_result_unless_cancelled(fut, result):
+    if not fut.cancelled():
+        fut.set_result(result)
+
+
+class _Server(asyncio.AbstractServer):
+    def __init__(self, loop, sockets, protocol_factory, backlog):
+        self._loop = loop
+        self._sockets = sockets
+        self._protocol_factory = protocol_factory
+        self._backlog = backlog
+        self._accept_tasks = []
+        self._active_count = 0  # live connections
+        self._waiters = []
+        self._serving = False
+        self._serve_forever_fut = None
+
+    def _attach(self):
+        self._active_count += 1
+
+    def _detach(self):
+        self._active_count -= 1
+        if self._active_count == 0 and self._sockets is None:
+            self._wakeup()
+
+    def _start_serving(self):
+        if self._serving:
+            return
+        self._serving = True
+        for sock in self._sockets:
+            sock.listen(self._backlog)
+            sock.setblocking(False)
+            self._accept_tasks.append(self._loop.create_task(self._accept_loop(sock)))
+
+    async def _accept_loop(self, sock):
+        while True:
+            try:
+                conn, _addr = await self._loop.sock_accept(sock)
+            except (asyncio.CancelledError, OSError):
+                return
+            conn.setblocking(False)
+            protocol = self._protocol_factory()
+            self._attach()
+            _new_transport(self._loop, conn, protocol, server=self)
+
+    def get_loop(self):
+        return self._loop
+
+    def is_serving(self):
+        return self._serving
+
+    @property
+    def sockets(self):
+        return tuple(self._sockets) if self._sockets is not None else ()
+
+    async def start_serving(self):
+        self._start_serving()
+
+    def close(self):
+        sockets = self._sockets
+        if sockets is None:
+            return
+        self._sockets = None
+        for task in self._accept_tasks:
+            task.cancel()
+        self._accept_tasks = []
+        for sock in sockets:
+            sock.close()
+        self._serving = False
+        if self._serve_forever_fut is not None and not self._serve_forever_fut.done():
+            self._serve_forever_fut.cancel()
+        if self._active_count == 0:
+            self._wakeup()
+
+    def _wakeup(self):
+        for w in self._waiters:
+            if not w.done():
+                w.set_result(None)
+        self._waiters = []
+
+    async def wait_closed(self):
+        if self._sockets is not None or self._active_count > 0:
+            waiter = self._loop.create_future()
+            self._waiters.append(waiter)
+            await waiter
+
+    async def serve_forever(self):
+        if self._serve_forever_fut is not None:
+            raise RuntimeError("server is already being awaited on serve_forever()")
+        self._start_serving()
+        self._serve_forever_fut = self._loop.create_future()
+        try:
+            await self._serve_forever_fut
+        except asyncio.CancelledError:
+            try:
+                self.close()
+                await self.wait_closed()
+            finally:
+                raise
+        finally:
+            self._serve_forever_fut = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.close()
+        await self.wait_closed()

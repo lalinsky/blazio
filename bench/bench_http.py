@@ -1,0 +1,112 @@
+"""Real HTTP benchmark: drive each loop's keep-alive server with `wrk` and
+report requests/sec plus p50/p99 latency, swept over connection counts.
+
+    PYTHONPATH=python .venv/bin/python bench/bench_http.py
+
+Requires `wrk` on PATH. The server (bench/http_server.py) runs in its own
+subprocess on the loop under test; wrk is an external, compiled load generator
+holding `-c` keep-alive connections, so this is a realistic measurement with
+honest latency distributions.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Which server to benchmark: the raw-socket http_server.py by default, or pass
+# aiohttp_server.py to exercise the full Transport/Protocol stack under aiohttp.
+SERVER = sys.argv[1] if len(sys.argv) > 1 else "http_server.py"
+CONNS = [10, 100, 500]
+# Long enough that connection-establishment ramp (the server accepts one conn
+# per loop iteration, so a burst of N connections takes a moment) is a
+# negligible fraction of the measured requests. Short runs (~5s) at high
+# concurrency report a p99 dominated by that ramp, not steady state.
+DURATION = 20
+BODY = 1024
+
+
+def to_ms(s):
+    s = s.strip()
+    if s.endswith("us"):
+        return float(s[:-2]) / 1000.0
+    if s.endswith("ms"):
+        return float(s[:-2])
+    if s.endswith("s"):
+        return float(s[:-1]) * 1000.0
+    return float(s)
+
+
+def start_server(name):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(HERE, "..", "python")
+    p = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, SERVER), name, str(BODY)],
+        stdout=subprocess.PIPE,
+        env=env,
+        text=True,
+    )
+    line = p.stdout.readline().strip()
+    if not line:
+        p.terminate()
+        p.wait()
+        raise RuntimeError(f"{SERVER} ({name}) failed to start")
+    time.sleep(0.3)
+    return p, int(line)
+
+
+def run_wrk(port, conns, duration):
+    threads = min(8, conns)
+    out = subprocess.run(
+        ["wrk", f"-t{threads}", f"-c{conns}", f"-d{duration}s", "--latency",
+         f"http://127.0.0.1:{port}/"],
+        capture_output=True, text=True,
+    ).stdout
+    rps = re.search(r"Requests/sec:\s+([\d.]+)", out)
+
+    def pct(p):
+        m = re.search(rf"^\s+{p}%\s+([\d.]+\w+)", out, re.M)
+        return to_ms(m.group(1)) if m else float("nan")
+
+    return (float(rps.group(1)) if rps else float("nan"), pct(50), pct(99))
+
+
+def available_loops():
+    loops = ["asyncio"]
+    for name in ("uvloop", "rsloop"):
+        try:
+            __import__(name)
+            loops.append(name)
+        except ImportError:
+            pass
+    loops.append("zioloop")
+    return loops
+
+
+def main():
+    if subprocess.run(["which", "wrk"], capture_output=True).returncode != 0:
+        sys.exit("wrk not found on PATH")
+    loops = available_loops()
+    print(f"server={SERVER}  {BODY}B body, {DURATION}s/run\n")
+    for conns in CONNS:
+        print(f"=== {conns} connections ===")
+        print(f"{'loop':>10} {'req/s':>12} {'p50 ms':>9} {'p99 ms':>9}")
+        rps_by_loop = {}
+        for name in loops:
+            p, port = start_server(name)
+            try:
+                rps, p50, p99 = run_wrk(port, conns, DURATION)
+            finally:
+                p.terminate()
+                p.wait()
+            rps_by_loop[name] = rps
+            print(f"{name:>10} {rps:>12,.0f} {p50:>9.2f} {p99:>9.2f}")
+        if "uvloop" in rps_by_loop and "zioloop" in rps_by_loop:
+            print(f"  zioloop vs uvloop: {rps_by_loop['zioloop'] / rps_by_loop['uvloop']:.2f}x")
+        print()
+
+
+if __name__ == "__main__":
+    main()

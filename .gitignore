@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Zig build artifacts
+zig-out/
+zig-cache/
+.zig-cache/
+
+# Native extension (built by `zig build`)
+python/zioloop/_zioloop.so
