@@ -93,7 +93,12 @@ class _Server(asyncio.AbstractServer):
             conn.setblocking(False)
             protocol = self._protocol_factory()
             self._attach()
-            _new_transport(self._loop, conn, protocol, server=self)
+            try:
+                _new_transport(self._loop, conn, protocol, server=self)
+            except BaseException:
+                self._detach()  # don't strand _active_count / wait_closed()
+                conn.close()
+                raise
 
     def get_loop(self):
         return self._loop

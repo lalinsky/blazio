@@ -350,9 +350,21 @@ fn loopInit(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds: ?*c.PyObject) call
 
 fn closeRuntime(self: *LoopObject) void {
     const rt = self.rt orelse return;
+    // Balance the ref each queued flush holds and drop the back-pointers before
+    // the Runtime is freed.
+    while (rt.flush_head) |st| {
+        rt.flush_head = st.flush_next;
+        st.flush_next = null;
+        st.flush_queued = false;
+        c.Py_DecRef(st.selfobj);
+    }
     // Drop any handles still queued.
     for (rt.ready.items[rt.ready_head..]) |h| c.Py_DecRef(h);
     rt.ready.deinit(gpa);
+    // In-flight sock ops and armed transports are not reaped here: their op
+    // structs, Future refs, and pinned buffers leak. Like stdlib asyncio,
+    // close() expects transports closed and pending ops settled first; a clean
+    // run_until_complete leaves nothing armed.
     rt.loop.deinit();
     gpa.destroy(rt);
     self.rt = null;
@@ -775,9 +787,12 @@ fn loopSockRecv(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyO
     const fut = newSockFuture(self_obj) orelse return null;
     const n: usize = if (nbytes < 0) 0 else @intCast(nbytes);
     if (n == 0) {
-        const empty = c.PyBytes_FromStringAndSize("", 0);
+        const empty = c.PyBytes_FromStringAndSize("", 0) orelse {
+            c.Py_DecRef(fut);
+            return null; // propagate the MemoryError synchronously
+        };
         futureSetResult(fut, empty);
-        if (empty) |b| c.Py_DecRef(b);
+        c.Py_DecRef(empty);
         return fut;
     }
 
@@ -1480,7 +1495,35 @@ fn transportSetProtocol(self_obj: ?*c.PyObject, proto: ?*c.PyObject) callconv(.c
     return newNone();
 }
 
+// The protocol<->transport reference cycle (protocol.transport = transport)
+// is only collectable if the transport is GC-tracked. An in-flight recv/send
+// holds a Py_IncRef on the transport, so GC can't collect one mid-I/O; clear
+// only runs once nothing is armed.
+fn transportTraverse(self_obj: ?*c.PyObject, visit: c.visitproc, arg: ?*anyopaque) callconv(.c) c_int {
+    const self: *TransportObject = @ptrCast(@alignCast(self_obj));
+    const st = self.st orelse return 0;
+    inline for (.{ st.protocol, st.sockobj, st.extra, st.server }) |ref| {
+        if (ref) |x| {
+            const r = visit.?(x, arg);
+            if (r != 0) return r;
+        }
+    }
+    return 0;
+}
+
+fn transportClear(self_obj: ?*c.PyObject) callconv(.c) c_int {
+    const self: *TransportObject = @ptrCast(@alignCast(self_obj));
+    if (self.st) |st| {
+        clearRef(&st.protocol);
+        clearRef(&st.sockobj);
+        clearRef(&st.extra);
+        clearRef(&st.server);
+    }
+    return 0;
+}
+
 fn transportDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
+    c.PyObject_GC_UnTrack(self_obj);
     const self: *TransportObject = @ptrCast(@alignCast(self_obj));
     if (self.st) |st| {
         // If connection_lost never ran (e.g. object dropped early), release refs.
@@ -1525,6 +1568,8 @@ var transport_methods = [_]c.PyMethodDef{
 
 var transport_slots = [_]c.PyType_Slot{
     .{ .slot = c.Py_tp_dealloc, .pfunc = @constCast(@ptrCast(&transportDealloc)) },
+    .{ .slot = c.Py_tp_traverse, .pfunc = @constCast(@ptrCast(&transportTraverse)) },
+    .{ .slot = c.Py_tp_clear, .pfunc = @constCast(@ptrCast(&transportClear)) },
     .{ .slot = c.Py_tp_methods, .pfunc = @ptrCast(&transport_methods) },
     .{ .slot = 0, .pfunc = null },
 };
@@ -1533,7 +1578,7 @@ var transport_spec = c.PyType_Spec{
     .name = "_zioloop.Transport",
     .basicsize = @sizeOf(TransportObject),
     .itemsize = 0,
-    .flags = c.Py_TPFLAGS_DEFAULT,
+    .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_HAVE_GC,
     .slots = &transport_slots,
 };
 
@@ -1593,9 +1638,11 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
 /// the drain run on the next iteration). Returns false if a callback raised a
 /// BaseException that must propagate out of run_forever.
 fn drainReady(rt: *Runtime) bool {
+    // Run the whole snapshotted batch even if a callback calls stop() midway;
+    // only the outer run_forever loop observes rt.stopping (matches asyncio).
     const count = rt.ready.items.len - rt.ready_head;
     var i: usize = 0;
-    while (i < count and !rt.stopping) : (i += 1) {
+    while (i < count) : (i += 1) {
         const h = rt.ready.items[rt.ready_head];
         rt.ready_head += 1;
         // Every entry is one of our native Handles: a C field check and a
@@ -1662,12 +1709,12 @@ fn loopRunForever(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
         // Run the ready queue, including anything the completions just
         // scheduled. drainReady snapshots the count, so callbacks scheduled
         // during the drain still defer to the next iteration (no I/O starvation).
-        if (!drainReady(rt)) {
+        const drained = drainReady(rt);
+        transportFlushAll(rt); // coalesced writes out (and flush refs balanced) even on BaseException
+        if (!drained) {
             rt.running = false;
             return null; // propagate BaseException
         }
-
-        transportFlushAll(rt); // coalesced writes go out before we block
     }
 
     rt.running = false;
@@ -1678,6 +1725,7 @@ fn loopStop(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyOb
     _ = ignored;
     const rt = rtOf(self_obj) orelse return closedError();
     rt.stopping = true;
+    rt.loop.wake(); // break a blocking poll if stop() came from another thread
     return newNone();
 }
 
@@ -1815,6 +1863,14 @@ fn initGlobals() bool {
     future_cancel_super = c.PyObject_GetAttrString(future_type, "cancel");
     if (future_cancel_super == null) return false;
     const base_tp: *c.PyTypeObject = @ptrCast(@alignCast(future_type));
+    // Appending SockExtra past tp_basicsize is only sound while Future is
+    // fixed-size and stores its dict at a positive in-struct offset. A negative
+    // tp_dictoffset (Py_TPFLAGS_MANAGED_DICT) or tp_itemsize != 0 would put our
+    // field on top of managed state.
+    if (base_tp.tp_itemsize != 0 or base_tp.tp_dictoffset < 0) {
+        _ = c.PyErr_SetString(c.PyExc_RuntimeError, "unexpected asyncio.Future layout for SockFuture");
+        return false;
+    }
     const base_size: usize = @intCast(base_tp.tp_basicsize);
     sockfuture_offset = base_size;
     sockfuture_spec.basicsize = @intCast(base_size + @sizeOf(SockExtra));

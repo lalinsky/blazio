@@ -71,15 +71,17 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                 raise OSError("getaddrinfo() returned empty list")
             exc = None
             for fam, typ, pro, _canon, addr in infos:
-                sock = socket.socket(fam, typ, pro)
+                sock = None
                 try:
+                    sock = socket.socket(fam, typ, pro)
                     sock.setblocking(False)
                     if local_addr is not None:
                         sock.bind(local_addr)
                     await self.sock_connect(sock, addr)
                     break
                 except OSError as e:
-                    sock.close()
+                    if sock is not None:
+                        sock.close()
                     sock = None
                     exc = e
             if sock is None:
