@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import traceback
+import weakref
 
 from ._zioloop import Loop as _Loop
 from ._ssl import default_client_context, make_ssl_transport
@@ -53,6 +54,8 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         self._signal_handlers = {}  # signum -> (callback, args)
         self._transports = {}       # fd -> transport, for reused _SelectorTransport
         self._selector = _NullSelector()  # _SelectorDatagramTransport.__repr__ probes it
+        self._asyncgens = weakref.WeakSet()
+        self._asyncgens_shutdown_called = False
         self._signal_ssock = None   # read end; a persistent sock_recv drains it
         self._signal_csock = None   # write end; set_wakeup_fd target
         self._signal_reader = None  # the reader task
@@ -300,12 +303,31 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     def run_forever(self):
         # asyncio helpers (gather, ensure_future, get_running_loop) rely on the
         # running-loop TLS that stock BaseEventLoop.run_forever sets. The hot
-        # loop itself is native; we just bracket it here.
+        # loop itself is native; we just bracket it here. We also install the
+        # async-generator hooks so shutdown_asyncgens() can finalize them.
+        old_agen_hooks = sys.get_asyncgen_hooks()
+        sys.set_asyncgen_hooks(firstiter=self._asyncgen_firstiter_hook,
+                               finalizer=self._asyncgen_finalizer_hook)
         asyncio.events._set_running_loop(self)
         try:
             super().run_forever()
         finally:
             asyncio.events._set_running_loop(None)
+            sys.set_asyncgen_hooks(*old_agen_hooks)
+
+    def _asyncgen_firstiter_hook(self, agen):
+        if self._asyncgens_shutdown_called:
+            import warnings
+            warnings.warn(
+                f"asynchronous generator {agen!r} was scheduled after "
+                f"loop.shutdown_asyncgens() call",
+                ResourceWarning, source=self)
+        self._asyncgens.add(agen)
+
+    def _asyncgen_finalizer_hook(self, agen):
+        self._asyncgens.discard(agen)
+        if not self.is_closed():
+            self.call_soon_threadsafe(self.create_task, agen.aclose())
 
     # -- run_until_complete ------------------------------------------------
 
@@ -602,8 +624,21 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     # -- shutdown hooks (asyncio.run teardown) ----------------------------
 
     async def shutdown_asyncgens(self):
-        # We don't track async generators yet; nothing to finalize.
-        return
+        self._asyncgens_shutdown_called = True
+        if not len(self._asyncgens):
+            return
+        closing_agens = list(self._asyncgens)
+        self._asyncgens.clear()
+        results = await asyncio.gather(
+            *[ag.aclose() for ag in closing_agens], return_exceptions=True)
+        for result, agen in zip(results, closing_agens):
+            if isinstance(result, Exception):
+                self.call_exception_handler({
+                    "message": f"an error occurred during closing of "
+                               f"asynchronous generator {agen!r}",
+                    "exception": result,
+                    "asyncgen": agen,
+                })
 
     async def shutdown_default_executor(self, *args):  # *args: ignore the 3.12 timeout arg
         ex = self._default_executor
