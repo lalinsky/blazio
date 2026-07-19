@@ -62,6 +62,9 @@ const Runtime = struct {
     flush_head: ?*TransportState = null,
     /// Persistent add_reader/add_writer watchers, keyed by (fd, direction).
     pollers: std.AutoHashMapUnmanaged(u64, *PollOp) = .empty,
+    /// Doubly-linked list of live native transports, so close() can drain any
+    /// still holding in-flight ops (linked per connection, not per op).
+    live_transports: ?*TransportState = null,
 };
 
 const LoopObject = extern struct {
@@ -352,6 +355,21 @@ fn loopInit(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds: ?*c.PyObject) call
 
 fn closeRuntime(self: *LoopObject) void {
     const rt = self.rt orelse return;
+    // Drain live transports: abort each (cancelling its in-flight recv/send)
+    // and tick until the cancellations are reaped, so connection_lost runs
+    // (releasing pins, closing fds, dropping Python refs) instead of leaking.
+    if (rt.live_transports != null) {
+        var node = rt.live_transports;
+        while (node) |st| {
+            node = st.live_next;
+            if (!st.conn_lost_called) transportForceAbort(st);
+        }
+        var guard: usize = 0;
+        while (rt.live_transports != null and guard < 4096) : (guard += 1) {
+            _ = rt.loop.tick(false) catch break;
+            while (rt.loop.nextDispatched()) |comp| comp.call(&rt.loop);
+        }
+    }
     // Balance the ref each queued flush holds and drop the back-pointers before
     // the Runtime is freed.
     while (rt.flush_head) |st| {
@@ -367,10 +385,9 @@ fn closeRuntime(self: *LoopObject) void {
     var poll_it = rt.pollers.valueIterator();
     while (poll_it.next()) |op| pollOpFree(op.*);
     rt.pollers.deinit(gpa);
-    // In-flight sock ops and armed transports are not reaped here: their op
-    // structs, Future refs, and pinned buffers leak. Like stdlib asyncio,
-    // close() expects transports closed and pending ops settled first; a clean
-    // run_until_complete leaves nothing armed.
+    // Raw sock ops on suspended tasks are not reaped: their op struct and one
+    // Future ref leak (the task itself leaks too). Like stdlib asyncio, close()
+    // expects tasks cancelled first; a clean run_until_complete leaves nothing.
     rt.loop.deinit();
     gpa.destroy(rt);
     self.rt = null;
@@ -1273,6 +1290,8 @@ const TransportState = struct {
     flush_queued: bool = false,
 
     close_exc: ?*c.PyObject = null, // strong; exception to hand connection_lost (SSL _force_close)
+    live_next: ?*TransportState = null, // rt.live_transports list
+    live_prev: ?*TransportState = null,
     paused: bool = false, // read paused
     closing: bool = false,
     aborting: bool = false,
@@ -1524,6 +1543,7 @@ fn transportFinishIfIdle(st: *TransportState) void {
 fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
     if (st.conn_lost_called) return;
     st.conn_lost_called = true;
+    transportUnlink(st);
     if (st.protocol) |p| {
         const reason = st.close_exc orelse (exc orelse borrowNone());
         const r = c.PyObject_CallMethodOneArg(p, str_connection_lost, reason);
@@ -1866,7 +1886,22 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
         .recv_buf = buf,
     };
     self.st = st;
+    transportLink(st); // track for close() drain
     return obj;
+}
+
+fn transportLink(st: *TransportState) void {
+    st.live_next = st.rt.live_transports;
+    st.live_prev = null;
+    if (st.rt.live_transports) |head| head.live_prev = st;
+    st.rt.live_transports = st;
+}
+
+fn transportUnlink(st: *TransportState) void {
+    if (st.live_prev) |p| p.live_next = st.live_next else st.rt.live_transports = st.live_next;
+    if (st.live_next) |n| n.live_prev = st.live_prev;
+    st.live_next = null;
+    st.live_prev = null;
 }
 
 // ---------------------------------------------------------------------------
