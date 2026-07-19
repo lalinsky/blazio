@@ -1259,6 +1259,10 @@ var str_resume_writing: ?*c.PyObject = null;
 var str_close: ?*c.PyObject = null;
 var str_detach: ?*c.PyObject = null;
 var str_fileno: ?*c.PyObject = null;
+var str_get_buffer: ?*c.PyObject = null;
+var str_buffer_updated: ?*c.PyObject = null;
+var buffered_protocol_type: ?*c.PyObject = null; // asyncio.BufferedProtocol
+var py_neg_one: ?*c.PyObject = null; // get_buffer(-1) sizehint
 
 const read_size: usize = 64 * 1024;
 const default_high_water: usize = 64 * 1024;
@@ -1278,6 +1282,9 @@ const TransportState = struct {
     recv_iov: [1]iovec = undefined,
     recv_buf: []u8,
     reading: bool = false,
+    buffered_proto: bool = false, // protocol implements get_buffer/buffer_updated
+    recv_pinned: bool = false, // the in-flight recv reads into a protocol buffer
+    recv_pin: c.Py_buffer = undefined, // that pinned buffer
 
     send: ev.NetSend = undefined,
     out_iov: std.ArrayListUnmanaged(iovec_const) = .empty, // accumulator, pinned not copied
@@ -1316,7 +1323,31 @@ fn tsOf(self_obj: ?*c.PyObject) ?*TransportState {
 
 fn transportArmRecv(st: *TransportState) void {
     if (st.reading or st.paused or st.closing) return;
-    st.recv = ev.NetRecv.init(st.fd, ev.ReadBuf.fromSlice(st.recv_buf, st.recv_iov[0..]), .{});
+    // BufferedProtocol path: recv straight into the protocol's own buffer (no
+    // per-read PyBytes). Otherwise recv into our buffer and deliver a bytes.
+    const buf: []u8 = if (st.buffered_proto) blk: {
+        const bufobj = c.PyObject_CallMethodOneArg(st.protocol, str_get_buffer, py_neg_one) orelse {
+            transportFatalPyErr(st);
+            return;
+        };
+        const rc = c.PyObject_GetBuffer(bufobj, &st.recv_pin, c.PyBUF_WRITABLE);
+        c.Py_DecRef(bufobj); // the Py_buffer holds its own ref now
+        if (rc < 0) {
+            transportFatalPyErr(st);
+            return;
+        }
+        const len: usize = @intCast(st.recv_pin.len);
+        if (len == 0) {
+            c.PyBuffer_Release(&st.recv_pin);
+            _ = c.PyErr_SetString(c.PyExc_RuntimeError, "get_buffer() returned an empty buffer");
+            transportFatalPyErr(st);
+            return;
+        }
+        st.recv_pinned = true;
+        break :blk @as([*]u8, @ptrCast(st.recv_pin.buf.?))[0..len];
+    } else st.recv_buf;
+
+    st.recv = ev.NetRecv.init(st.fd, ev.ReadBuf.fromSlice(buf, st.recv_iov[0..]), .{});
     st.recv.c.callback = transportReadDone;
     st.recv.c.userdata = st;
     st.reading = true;
@@ -1329,6 +1360,12 @@ fn transportReadDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     const st: *TransportState = @ptrCast(@alignCast(comp.userdata.?));
     defer c.Py_DecRef(st.selfobj);
     st.reading = false;
+    // Release the get_buffer pin (if this recv used one) once, up front.
+    const pinned = st.recv_pinned;
+    if (pinned) {
+        c.PyBuffer_Release(&st.recv_pin);
+        st.recv_pinned = false;
+    }
 
     if (st.closing) {
         transportFinishIfIdle(st);
@@ -1339,18 +1376,30 @@ fn transportReadDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
             transportEof(st);
             return;
         }
-        const bytes = c.PyBytes_FromStringAndSize(st.recv_buf.ptr, @intCast(n)) orelse {
-            transportFatalPyErr(st);
-            return;
+        const r = if (pinned) blk: {
+            // Buffered protocol: the data is already in its buffer; just notify.
+            const nobj = c.PyLong_FromSize_t(n) orelse {
+                transportFatalPyErr(st);
+                return;
+            };
+            const res = c.PyObject_CallMethodOneArg(st.protocol, str_buffer_updated, nobj);
+            c.Py_DecRef(nobj);
+            break :blk res;
+        } else blk: {
+            const bytes = c.PyBytes_FromStringAndSize(st.recv_buf.ptr, @intCast(n)) orelse {
+                transportFatalPyErr(st);
+                return;
+            };
+            const res = c.PyObject_CallMethodOneArg(st.protocol, str_data_received, bytes);
+            c.Py_DecRef(bytes);
+            break :blk res;
         };
-        const r = c.PyObject_CallMethodOneArg(st.protocol, str_data_received, bytes);
-        c.Py_DecRef(bytes);
         if (r == null) {
             transportFatalPyErr(st);
             return;
         }
         c.Py_DecRef(r);
-        // data_received may have paused or closed us; re-check before re-arming.
+        // the callback may have paused or closed us; re-check before re-arming.
         if (!st.closing and !st.paused) transportArmRecv(st);
     } else |_| {
         transportFatalOsError(st);
@@ -1792,11 +1841,19 @@ fn transportGetProtocol(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(
     return newNone();
 }
 
+fn transportDetectBuffered(st: *TransportState) void {
+    st.buffered_proto = if (st.protocol) |p|
+        c.PyObject_IsInstance(p, buffered_protocol_type.?) == 1
+    else
+        false;
+}
+
 fn transportSetProtocol(self_obj: ?*c.PyObject, proto: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     if (tsOf(self_obj)) |st| {
         if (proto) |p| c.Py_IncRef(p);
         clearRef(&st.protocol);
         st.protocol = proto;
+        transportDetectBuffered(st);
     }
     return newNone();
 }
@@ -1938,6 +1995,7 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
     };
     self.st = st;
     transportLink(st); // track for close() drain
+    transportDetectBuffered(st);
     return obj;
 }
 
@@ -2221,17 +2279,23 @@ fn initGlobals() bool {
     const names = [_][*c]const u8{
         "connection_made", "data_received",  "eof_received", "connection_lost",
         "pause_writing",   "resume_writing", "close",        "_detach",
-        "fileno",
+        "fileno",          "get_buffer",     "buffer_updated",
     };
     const slots = [_]*?*c.PyObject{
         &str_connection_made, &str_data_received,  &str_eof_received, &str_connection_lost,
         &str_pause_writing,   &str_resume_writing, &str_close,      &str_detach,
-        &str_fileno,
+        &str_fileno,          &str_get_buffer,     &str_buffer_updated,
     };
     for (names, slots) |n, s| {
         s.* = c.PyUnicode_InternFromString(n);
         if (s.* == null) return false;
     }
+    py_neg_one = c.PyLong_FromLong(-1);
+    if (py_neg_one == null) return false;
+    const asyncio_mod = c.PyImport_ImportModule("asyncio") orelse return false;
+    defer c.Py_DecRef(asyncio_mod);
+    buffered_protocol_type = c.PyObject_GetAttrString(asyncio_mod, "BufferedProtocol");
+    if (buffered_protocol_type == null) return false;
     transport_type = c.PyType_FromSpec(&transport_spec);
     if (transport_type == null) return false;
     return true;
