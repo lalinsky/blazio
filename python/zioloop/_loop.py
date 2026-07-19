@@ -16,6 +16,7 @@ import sys
 import traceback
 
 from ._zioloop import Loop as _Loop
+from ._ssl import default_client_context, make_ssl_transport
 from ._transport import _Server, _new_transport
 
 
@@ -60,7 +61,14 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                                 ssl=None, family=0, proto=0, flags=0, sock=None,
                                 local_addr=None, server_hostname=None, **_ignored):
         if ssl:
-            raise NotImplementedError("zioloop: TLS/create_connection ssl= not supported yet")
+            import ssl as _sslmod
+            sslcontext = ssl if isinstance(ssl, _sslmod.SSLContext) else default_client_context()
+            if server_hostname is None:
+                if host is None:
+                    raise ValueError("server_hostname is required for ssl without a host")
+                server_hostname = host
+        else:
+            sslcontext = None
         if sock is None:
             if host is None or port is None:
                 raise ValueError("host and port required when sock is None")
@@ -91,7 +99,13 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
 
         protocol = protocol_factory()
         waiter = self.create_future()
-        transport = _new_transport(self, sock, protocol, waiter=waiter)
+        if sslcontext is not None:
+            transport = make_ssl_transport(
+                self, sock, protocol, sslcontext, waiter,
+                server_side=False, server_hostname=server_hostname,
+            )
+        else:
+            transport = _new_transport(self, sock, protocol, waiter=waiter)
         try:
             await waiter
         except BaseException:
@@ -104,7 +118,9 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                             backlog=100, ssl=None, reuse_address=None, reuse_port=None,
                             start_serving=True, **_ignored):
         if ssl:
-            raise NotImplementedError("zioloop: TLS/create_server ssl= not supported yet")
+            import ssl as _sslmod
+            if not isinstance(ssl, _sslmod.SSLContext):
+                raise TypeError("ssl= must be an SSLContext for a server")
         if sock is not None:
             sockets = [sock]
         else:
@@ -130,7 +146,7 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                     s.close()
                 raise
 
-        server = _Server(self, sockets, protocol_factory, backlog)
+        server = _Server(self, sockets, protocol_factory, backlog, ssl or None)
         if start_serving:
             server._start_serving()
         return server

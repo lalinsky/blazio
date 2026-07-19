@@ -1057,6 +1057,7 @@ const TransportState = struct {
     flush_next: ?*TransportState = null, // next in rt.flush_head
     flush_queued: bool = false,
 
+    close_exc: ?*c.PyObject = null, // strong; exception to hand connection_lost (SSL _force_close)
     paused: bool = false, // read paused
     closing: bool = false,
     aborting: bool = false,
@@ -1309,9 +1310,11 @@ fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
     if (st.conn_lost_called) return;
     st.conn_lost_called = true;
     if (st.protocol) |p| {
-        const r = c.PyObject_CallMethodOneArg(p, str_connection_lost, exc orelse borrowNone());
+        const reason = st.close_exc orelse (exc orelse borrowNone());
+        const r = c.PyObject_CallMethodOneArg(p, str_connection_lost, reason);
         if (r == null) c.PyErr_WriteUnraisable(p) else c.Py_DecRef(r);
     }
+    clearRef(&st.close_exc);
     if (st.sockobj) |s| {
         const r = c.PyObject_CallMethodNoArgs(s, str_close);
         if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
@@ -1408,17 +1411,36 @@ fn transportClose(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
     return newNone();
 }
 
-fn transportAbort(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObject {
-    _ = ignored;
-    const st = tsOf(self_obj) orelse return newNone();
-    if (st.conn_lost_called) return newNone();
-    // abort() discards queued writes; clear out_pin so connection_lost, which
-    // also releases it, can't double-release. In-flight pins drain there.
+fn transportForceAbort(st: *TransportState) void {
+    if (st.conn_lost_called) return;
+    // Discard queued writes; clear out_pin so connection_lost, which also
+    // releases it, can't double-release. In-flight pins drain there.
     for (st.out_pin.items) |*pb| c.PyBuffer_Release(pb);
     for (st.out_iov.items) |iov| st.buffered -= iov.len;
     st.out_iov.clearRetainingCapacity();
     st.out_pin.clearRetainingCapacity();
     transportAbortInflight(st);
+}
+
+fn transportAbort(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    _ = ignored;
+    if (tsOf(self_obj)) |st| transportForceAbort(st);
+    return newNone();
+}
+
+/// _force_close(exc): SSLProtocol tears the raw connection down through this and
+/// relies on connection_lost(exc) to carry the reason (e.g. a cert error), so we
+/// stash exc for transportDoConnectionLost.
+fn transportForceClose(self_obj: ?*c.PyObject, exc: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    if (tsOf(self_obj)) |st| {
+        if (exc) |e| {
+            if (e != borrowNone() and st.close_exc == null) {
+                c.Py_IncRef(e);
+                st.close_exc = e;
+            }
+        }
+        transportForceAbort(st);
+    }
     return newNone();
 }
 
@@ -1531,6 +1553,7 @@ fn transportDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
         if (st.sockobj) |s| c.Py_DecRef(s);
         if (st.extra) |e| c.Py_DecRef(e);
         if (st.server) |s| c.Py_DecRef(s);
+        if (st.close_exc) |e| c.Py_DecRef(e);
         if (st.recv_buf.len != 0) gpa.free(st.recv_buf);
         // If connection_lost never ran, write pins may still be held.
         for (st.out_pin.items) |*pb| c.PyBuffer_Release(pb);
@@ -1555,6 +1578,7 @@ var transport_methods = [_]c.PyMethodDef{
     .{ .ml_name = "can_write_eof", .ml_meth = transportCanWriteEof, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "close", .ml_meth = transportClose, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "abort", .ml_meth = transportAbort, .ml_flags = c.METH_NOARGS, .ml_doc = null },
+    .{ .ml_name = "_force_close", .ml_meth = transportForceClose, .ml_flags = c.METH_O, .ml_doc = null },
     .{ .ml_name = "is_closing", .ml_meth = transportIsClosing, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "pause_reading", .ml_meth = transportPauseReading, .ml_flags = c.METH_NOARGS, .ml_doc = null },
     .{ .ml_name = "resume_reading", .ml_meth = transportResumeReading, .ml_flags = c.METH_NOARGS, .ml_doc = null },

@@ -56,11 +56,12 @@ def _set_result_unless_cancelled(fut, result):
 
 
 class _Server(asyncio.AbstractServer):
-    def __init__(self, loop, sockets, protocol_factory, backlog):
+    def __init__(self, loop, sockets, protocol_factory, backlog, sslcontext=None):
         self._loop = loop
         self._sockets = sockets
         self._protocol_factory = protocol_factory
         self._backlog = backlog
+        self._sslcontext = sslcontext
         self._accept_tasks = []
         self._active_count = 0  # live connections
         self._waiters = []
@@ -94,7 +95,12 @@ class _Server(asyncio.AbstractServer):
             protocol = self._protocol_factory()
             self._attach()
             try:
-                _new_transport(self._loop, conn, protocol, server=self)
+                if self._sslcontext is not None:
+                    from ._ssl import make_ssl_transport  # lazy: avoids import cycle
+                    make_ssl_transport(self._loop, conn, protocol, self._sslcontext,
+                                       None, server_side=True, server=self)
+                else:
+                    _new_transport(self._loop, conn, protocol, server=self)
             except BaseException:
                 self._detach()  # don't strand _active_count / wait_closed()
                 conn.close()
