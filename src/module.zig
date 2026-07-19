@@ -1724,6 +1724,16 @@ fn loopRunForever(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
             return null;
         }
 
+        // Run pending Python signal handlers. tick() returns on EINTR, so a
+        // signal that interrupted the poll lands here -- this gives our native
+        // loop PEP 475 semantics (e.g. asyncio.run's SIGINT -> KeyboardInterrupt)
+        // even without an add_signal_handler wakeup fd.
+        if (c.PyErr_CheckSignals() < 0) {
+            transportFlushAll(rt);
+            rt.running = false;
+            return null; // propagate KeyboardInterrupt / SystemExit
+        }
+
         // Run the completions tick() collected (GIL held): each callback
         // resolves its future / delivers data_received and may call_soon.
         while (rt.loop.nextDispatched()) |comp| {

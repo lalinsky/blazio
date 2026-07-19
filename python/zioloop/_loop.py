@@ -20,12 +20,22 @@ from ._ssl import default_client_context, make_ssl_transport
 from ._transport import _Server, _new_transport
 
 
+def _signal_noop(signum, frame):
+    # CPython runs this so the signal's wakeup byte is written; the reader loop
+    # does the real dispatch.
+    pass
+
+
 class EventLoop(_Loop, asyncio.AbstractEventLoop):
     def __init__(self):
         super().__init__()
         self._exception_handler = None
         self._task_factory = None
         self._default_executor = None
+        self._signal_handlers = {}  # signum -> (callback, args)
+        self._signal_ssock = None   # read end; a persistent sock_recv drains it
+        self._signal_csock = None   # write end; set_wakeup_fd target
+        self._signal_reader = None  # the reader task
 
     # -- executor / threads ------------------------------------------------
     # Works because run_forever releases the GIL around the blocking poll, so
@@ -53,6 +63,98 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
 
     async def getnameinfo(self, sockaddr, flags=0):
         return await self.run_in_executor(None, socket.getnameinfo, sockaddr, flags)
+
+    # -- signals -----------------------------------------------------------
+    # Unix only (asyncio raises NotImplementedError on Windows). We go through
+    # CPython's signal module rather than installing our own sigaction, so
+    # signal.signal/KeyboardInterrupt keep working: signal.set_wakeup_fd points
+    # at one end of a socketpair, CPython writes the signal number as a byte on
+    # every signal, and a persistent sock_recv on the other end both wakes the
+    # loop and delivers the signum to dispatch.
+
+    def add_signal_handler(self, sig, callback, *args):
+        import signal
+        import threading
+        if sys.platform == "win32":
+            raise NotImplementedError("add_signal_handler() is not supported on Windows")
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("add_signal_handler() must be called from the main thread")
+        if not isinstance(sig, int):
+            raise TypeError(f"sig must be an int, not {sig!r}")
+        if sig not in signal.valid_signals():
+            raise ValueError(f"invalid signal number {sig}")
+        self._setup_signal_wakeup()
+        self._signal_handlers[sig] = (callback, args)
+        try:
+            # A no-op Python handler keeps CPython's machinery running for this
+            # signal (so the wakeup byte is written); dispatch happens in the reader.
+            signal.signal(sig, _signal_noop)
+            signal.siginterrupt(sig, False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            del self._signal_handlers[sig]
+            if not self._signal_handlers:
+                self._teardown_signal_wakeup()
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(str(exc)) from None
+
+    def remove_signal_handler(self, sig):
+        import signal
+        if sig not in self._signal_handlers:
+            return False
+        del self._signal_handlers[sig]
+        handler = signal.default_int_handler if sig == signal.SIGINT else signal.SIG_DFL
+        try:
+            signal.signal(sig, handler)
+        except OSError:
+            pass
+        if not self._signal_handlers:
+            self._teardown_signal_wakeup()
+        return True
+
+    def _setup_signal_wakeup(self):
+        if self._signal_ssock is not None:
+            return
+        import signal
+        self._signal_ssock, self._signal_csock = socket.socketpair()
+        self._signal_ssock.setblocking(False)
+        self._signal_csock.setblocking(False)
+        # warn_on_full_buffer=False: a burst just coalesces, we don't want noise.
+        signal.set_wakeup_fd(self._signal_csock.fileno(), warn_on_full_buffer=False)
+        self._signal_reader = self.create_task(self._signal_reader_loop())
+
+    async def _signal_reader_loop(self):
+        try:
+            while True:
+                data = await self.sock_recv(self._signal_ssock, 4096)
+                if not data:
+                    return
+                for signum in data:  # each byte is a signal number
+                    handler = self._signal_handlers.get(signum)
+                    if handler is not None:
+                        callback, args = handler
+                        self.call_soon(callback, *args)
+        except asyncio.CancelledError:
+            pass
+
+    def _teardown_signal_wakeup(self):
+        import signal
+        try:
+            signal.set_wakeup_fd(-1)
+        except (ValueError, OSError):
+            pass
+        if self._signal_reader is not None:
+            self._signal_reader.cancel()
+            self._signal_reader = None
+        if self._signal_ssock is not None:
+            self._signal_ssock.close()
+            self._signal_csock.close()
+            self._signal_ssock = self._signal_csock = None
+
+    def close(self):
+        for sig in list(self._signal_handlers):
+            self.remove_signal_handler(sig)
+        super().close()
 
     # -- transports: create_connection / create_server ---------------------
     # Built on the completion sock_* ops (not add_reader), like uvloop.
