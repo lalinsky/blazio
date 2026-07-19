@@ -57,6 +57,11 @@ const Runtime = struct {
     ready_head: usize = 0,
     running: bool = false,
     stopping: bool = false,
+    /// Intrusive LIFO of transports with buffered output to flush at the end of
+    /// the current run_forever iteration. Coalescing per-iteration writes into a
+    /// single send() is what lets a headers+body response go out in one syscall
+    /// (like uvloop's writev), instead of one send per transport.write() call.
+    flush_head: ?*TransportState = null,
 };
 
 const LoopObject = extern struct {
@@ -1023,6 +1028,7 @@ const write_low_water: usize = 16 * 1024;
 const TransportState = struct {
     selfobj: *c.PyObject, // the owning TransportObject (borrowed; ref'd per op)
     loop: *ev.Loop,
+    rt: *Runtime, // owning runtime, for the end-of-iteration flush list
     protocol: ?*c.PyObject, // strong
     sockobj: ?*c.PyObject, // strong (Python socket)
     extra: ?*c.PyObject, // strong (dict for get_extra_info)
@@ -1035,11 +1041,18 @@ const TransportState = struct {
     reading: bool = false,
 
     send: ev.NetSend = undefined,
-    send_iov: [1]iovec_const = undefined,
-    out_buf: std.ArrayListUnmanaged(u8) = .empty, // accumulation
-    send_buf: std.ArrayListUnmanaged(u8) = .empty, // in-flight snapshot
-    send_off: usize = 0,
+    // Write accumulator: buffers not yet handed to a NetSend (FIFO, parallel
+    // arrays). We hold each buffer's Py_buffer pin rather than copying, and
+    // release it once the bytes are sent -- zero-copy vectored writes.
+    w_iov: std.ArrayListUnmanaged(iovec_const) = .empty,
+    w_pin: std.ArrayListUnmanaged(c.Py_buffer) = .empty,
+    // In-flight snapshot: the single NetSend's buffers (parallel arrays).
+    w_send_iov: std.ArrayListUnmanaged(iovec_const) = .empty,
+    w_send_pin: std.ArrayListUnmanaged(c.Py_buffer) = .empty,
+    w_buffered: usize = 0, // total unsent bytes (accumulator + in-flight), for flow control
     sending: bool = false,
+    flush_next: ?*TransportState = null, // next in rt.flush_head list
+    flush_queued: bool = false, // already on the flush list this iteration
 
     paused: bool = false, // read paused
     closing: bool = false,
@@ -1120,42 +1133,64 @@ fn transportEof(st: *TransportState) void {
 // -- writing -----------------------------------------------------------------
 
 fn transportPending(st: *TransportState) usize {
-    return st.out_buf.items.len + (st.send_buf.items.len - st.send_off);
-}
-
-const SendResult = union(enum) { sent: usize, would_block, fatal };
-
-fn rawSend(fd: osnet.fd_t, buf: []const u8) SendResult {
-    // Python installs SIG_IGN for SIGPIPE, so a broken pipe returns EPIPE
-    // rather than raising a signal; flags=0 is safe.
-    const rc = std.c.send(@intCast(fd), buf.ptr, buf.len, 0);
-    if (rc >= 0) return .{ .sent = @intCast(rc) };
-    const e = std.c._errno().*;
-    if (e == @intFromEnum(std.c.E.AGAIN)) return .would_block;
-    return .fatal;
+    return st.w_buffered;
 }
 
 fn rawShutdownWrite(fd: osnet.fd_t) void {
     _ = std.c.shutdown(@intCast(fd), 1); // SHUT_WR
 }
 
+// Cap iovecs per NetSend at the kernel's IOV_MAX; any overflow rides the next
+// send once this batch's consumed prefix is trimmed.
+const max_send_iov = 1024;
+
+/// Move the write accumulator into the in-flight slot and arm the single
+/// NetSend. Every write() flows through this one ordered path, so nothing is
+/// ever sent ahead of previously-buffered data (the ordering guard).
 fn transportStartSend(st: *TransportState) void {
-    if (st.sending or st.out_buf.items.len == 0) return;
-    // Swap the accumulation buffer into the in-flight buffer, so new writes
-    // append to a fresh out_buf and can't reallocate the slice being sent.
-    std.mem.swap(std.ArrayListUnmanaged(u8), &st.out_buf, &st.send_buf);
-    st.send_off = 0;
+    if (st.sending or st.w_iov.items.len == 0) return;
+    std.mem.swap(std.ArrayListUnmanaged(iovec_const), &st.w_iov, &st.w_send_iov);
+    std.mem.swap(std.ArrayListUnmanaged(c.Py_buffer), &st.w_pin, &st.w_send_pin);
     transportArmSend(st);
 }
 
 fn transportArmSend(st: *TransportState) void {
-    const remaining = st.send_buf.items[st.send_off..];
-    st.send = ev.NetSend.init(st.fd, ev.WriteBuf.fromSlice(remaining, st.send_iov[0..]), .{});
+    const n = @min(st.w_send_iov.items.len, max_send_iov);
+    st.send = ev.NetSend.init(st.fd, .{ .iovecs = st.w_send_iov.items[0..n] }, .{});
     st.send.c.callback = transportWriteDone;
     st.send.c.userdata = st;
     st.sending = true;
-    c.Py_IncRef(st.selfobj);
+    c.Py_IncRef(st.selfobj); // keep the transport alive while the op is in flight
     st.loop.add(&st.send.c);
+}
+
+/// Release the pins for buffers fully covered by an n-byte send, trim the one
+/// straddling the boundary, and drop the consumed prefix from the in-flight
+/// arrays. The remaining entries (partial send, or overflow past IOV_MAX) stay
+/// for the next arm.
+fn transportConsumeSent(st: *TransportState, n_sent: usize) void {
+    var remaining = n_sent;
+    var i: usize = 0;
+    const iovs = st.w_send_iov.items;
+    const pins = st.w_send_pin.items;
+    while (i < iovs.len and remaining >= iovs[i].len) {
+        remaining -= iovs[i].len;
+        st.w_buffered -= iovs[i].len;
+        c.PyBuffer_Release(&pins[i]);
+        i += 1;
+    }
+    if (i < iovs.len and remaining > 0) {
+        iovs[i].base += remaining; // advance into the partially-sent buffer
+        iovs[i].len -= remaining;
+        st.w_buffered -= remaining;
+    }
+    if (i > 0) {
+        const nrem = iovs.len - i;
+        std.mem.copyForwards(iovec_const, st.w_send_iov.items[0..nrem], st.w_send_iov.items[i..]);
+        std.mem.copyForwards(c.Py_buffer, st.w_send_pin.items[0..nrem], st.w_send_pin.items[i..]);
+        st.w_send_iov.items.len = nrem;
+        st.w_send_pin.items.len = nrem;
+    }
 }
 
 fn transportWriteDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
@@ -1165,25 +1200,21 @@ fn transportWriteDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     st.sending = false;
 
     if (st.aborting) {
-        transportFinishIfIdle(st);
+        transportFinishIfIdle(st); // in-flight pins are released in connection_lost
         return;
     }
     if (comp.cast(ev.NetSend).getResult()) |n| {
-        st.send_off += n;
-        if (st.send_off < st.send_buf.items.len) {
-            transportArmSend(st); // more of the snapshot to send
+        transportConsumeSent(st, n);
+        if (st.w_send_iov.items.len > 0) {
+            transportArmSend(st); // partial send, or iovecs past IOV_MAX
             return;
         }
-        st.send_buf.clearRetainingCapacity();
-        st.send_off = 0;
         transportMaybeResume(st);
-        if (st.out_buf.items.len > 0) {
-            transportStartSend(st); // more accumulated (also drains on close)
+        if (st.w_iov.items.len > 0) {
+            transportStartSend(st); // drain writes accumulated during the send
             return;
         }
-        if (st.eof_written and !st.closing) {
-            rawShutdownWrite(st.fd);
-        }
+        if (st.eof_written and !st.closing) rawShutdownWrite(st.fd);
         if (st.closing) transportFinishIfIdle(st);
     } else |_| {
         if (st.closing) {
@@ -1191,6 +1222,36 @@ fn transportWriteDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
         } else {
             transportFatalOsError(st);
         }
+    }
+}
+
+// -- coalesced flush ---------------------------------------------------------
+
+fn transportQueueFlush(st: *TransportState) void {
+    if (st.flush_queued) return;
+    st.flush_queued = true;
+    c.Py_IncRef(st.selfobj); // keep the transport alive while queued
+    st.flush_next = st.rt.flush_head;
+    st.rt.flush_head = st;
+}
+
+/// Arm the transport's single NetSend over everything buffered this iteration,
+/// coalescing all of the iteration's write() calls into one vectored send.
+fn transportFlushOutput(st: *TransportState) void {
+    if (st.conn_lost_called) return;
+    transportStartSend(st); // no-ops if already sending or nothing buffered
+}
+
+/// Drain the runtime's flush list at the end of a run_forever iteration.
+fn transportFlushAll(rt: *Runtime) void {
+    var node = rt.flush_head;
+    rt.flush_head = null;
+    while (node) |st| {
+        node = st.flush_next;
+        st.flush_next = null;
+        st.flush_queued = false;
+        transportFlushOutput(st);
+        c.Py_DecRef(st.selfobj); // matched to transportQueueFlush
     }
 }
 
@@ -1245,12 +1306,16 @@ fn transportFatalPyErr(st: *TransportState) void {
 fn transportClose(st: *TransportState) void {
     if (st.closing) return;
     st.closing = true;
-    if (st.reading) st.loop.cancel(&st.recv.c); // stop reading; flush any writes
+    if (st.reading) st.loop.cancel(&st.recv.c); // stop reading
+    transportFlushOutput(st); // close() flushes buffered writes before finishing
     transportFinishIfIdle(st);
 }
 
 fn transportFinishIfIdle(st: *TransportState) void {
-    if (st.closing and !st.reading and !st.sending) {
+    // No buffered writes either: a close() with data still queued has to drain
+    // it (!sending covers the in-flight NetSend, w_iov the accumulator) before
+    // connection_lost releases the pins.
+    if (st.closing and !st.reading and !st.sending and st.w_iov.items.len == 0) {
         transportDoConnectionLost(st, null);
     }
 }
@@ -1280,10 +1345,20 @@ fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
         gpa.free(st.recv_buf);
         st.recv_buf = &.{};
     }
-    st.out_buf.deinit(gpa);
-    st.out_buf = .empty;
-    st.send_buf.deinit(gpa);
-    st.send_buf = .empty;
+    // Release every held write pin (accumulator + in-flight), then free the
+    // vectors. Any in-flight NetSend has already been reaped by the time we get
+    // here (transportFinishIfIdle gates on !sending).
+    for (st.w_pin.items) |*pb| c.PyBuffer_Release(pb);
+    for (st.w_send_pin.items) |*pb| c.PyBuffer_Release(pb);
+    st.w_iov.deinit(gpa);
+    st.w_iov = .empty;
+    st.w_pin.deinit(gpa);
+    st.w_pin = .empty;
+    st.w_send_iov.deinit(gpa);
+    st.w_send_iov = .empty;
+    st.w_send_pin.deinit(gpa);
+    st.w_send_pin = .empty;
+    st.w_buffered = 0;
 }
 
 // -- Python-visible methods --------------------------------------------------
@@ -1294,29 +1369,31 @@ fn tpWrite(self_obj: ?*c.PyObject, data: ?*c.PyObject) callconv(.c) ?*c.PyObject
 
     var view: c.Py_buffer = undefined;
     if (c.PyObject_GetBuffer(data, &view, c.PyBUF_SIMPLE) < 0) return null;
-    defer c.PyBuffer_Release(&view);
     const len: usize = @intCast(view.len);
-    if (len == 0) return pyNone();
-    const bytes: [*]const u8 = @ptrCast(view.buf.?);
-
-    if (!st.sending and st.out_buf.items.len == 0) {
-        // Synchronous fast path: send now; only buffer the unsent tail.
-        switch (rawSend(st.fd, bytes[0..len])) {
-            .sent => |sent| {
-                if (sent == len) return pyNone();
-                st.out_buf.appendSlice(gpa, bytes[sent..len]) catch return c.PyErr_NoMemory();
-            },
-            .would_block => st.out_buf.appendSlice(gpa, bytes[0..len]) catch return c.PyErr_NoMemory(),
-            .fatal => {
-                transportFatalOsError(st);
-                return pyNone();
-            },
-        }
-    } else {
-        st.out_buf.appendSlice(gpa, bytes[0..len]) catch return c.PyErr_NoMemory();
+    if (len == 0) {
+        c.PyBuffer_Release(&view);
+        return pyNone();
     }
+
+    // Pin the buffer (no copy) and record its iovec; the pin is released once
+    // the bytes have been sent. The actual send is coalesced at the end of the
+    // loop iteration (transportFlushAll) into one vectored NetSend, so
+    // headers+body written back-to-back go out together. While a NetSend is in
+    // flight, later writes just accumulate here in order and drain when it
+    // completes -- nothing is ever sent ahead of buffered data.
+    const iov = iovec_const{ .base = @ptrCast(view.buf.?), .len = len };
+    st.w_iov.append(gpa, iov) catch {
+        c.PyBuffer_Release(&view);
+        return c.PyErr_NoMemory();
+    };
+    st.w_pin.append(gpa, view) catch {
+        _ = st.w_iov.pop();
+        c.PyBuffer_Release(&view);
+        return c.PyErr_NoMemory();
+    };
+    st.w_buffered += len;
     transportMaybePause(st);
-    if (!st.sending) transportStartSend(st);
+    if (!st.sending) transportQueueFlush(st);
     return pyNone();
 }
 
@@ -1334,7 +1411,9 @@ fn tpWriteEof(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.Py
     const st = tsOf(self_obj) orelse return pyNone();
     if (st.eof_written or st.closing) return pyNone();
     st.eof_written = true;
-    if (!st.sending) rawShutdownWrite(st.fd);
+    // If nothing is pending, shut down the write half now; otherwise the
+    // NetSend completion does it once the buffered data has gone out.
+    if (!st.sending and st.w_iov.items.len == 0) rawShutdownWrite(st.fd);
     return pyNone();
 }
 
@@ -1355,7 +1434,13 @@ fn tpAbort(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.PyObj
     _ = ignored;
     const st = tsOf(self_obj) orelse return pyNone();
     if (st.conn_lost_called) return pyNone();
-    st.out_buf.clearRetainingCapacity(); // abort() discards unsent data
+    // abort() discards not-yet-submitted writes: release their pins and clear
+    // the accumulator (the in-flight NetSend's pins are freed in connection_lost
+    // after it is reaped). Clearing w_pin here avoids a double release.
+    for (st.w_pin.items) |*pb| c.PyBuffer_Release(pb);
+    for (st.w_iov.items) |iov| st.w_buffered -= iov.len;
+    st.w_iov.clearRetainingCapacity();
+    st.w_pin.clearRetainingCapacity();
     transportAbortInflight(st);
     return pyNone();
 }
@@ -1442,8 +1527,13 @@ fn transportDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
         if (st.extra) |e| c.Py_DecRef(e);
         if (st.server) |s| c.Py_DecRef(s);
         if (st.recv_buf.len != 0) gpa.free(st.recv_buf);
-        st.out_buf.deinit(gpa);
-        st.send_buf.deinit(gpa);
+        // If connection_lost never ran, write pins may still be held.
+        for (st.w_pin.items) |*pb| c.PyBuffer_Release(pb);
+        for (st.w_send_pin.items) |*pb| c.PyBuffer_Release(pb);
+        st.w_iov.deinit(gpa);
+        st.w_pin.deinit(gpa);
+        st.w_send_iov.deinit(gpa);
+        st.w_send_pin.deinit(gpa);
         gpa.destroy(st);
         self.st = null;
     }
@@ -1521,6 +1611,7 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
     st.* = .{
         .selfobj = obj,
         .loop = &rt.loop,
+        .rt = rt,
         .protocol = protocol,
         .sockobj = sock,
         .extra = extra,
@@ -1613,6 +1704,10 @@ fn loopRunForever(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
             rt.running = false;
             return null; // propagate BaseException
         }
+
+        // Flush transports that buffered output this iteration; each coalesces
+        // its writes into a single send before we block in the next tick.
+        transportFlushAll(rt);
     }
 
     rt.running = false;
