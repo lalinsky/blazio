@@ -341,6 +341,28 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
             peer = None
         return conn, peer
 
+    async def sock_sendfile(self, sock, file, offset=0, count=None, *, fallback=True):
+        self._check_sendfile_params(sock, file, offset, count)
+        # zio's NetSendFile reads from the fd at `offset` (it doesn't move the
+        # file position); count is None -> to EOF, encoded as -1 natively.
+        return await self._sock_sendfile(
+            sock.fileno(), file.fileno(), offset, -1 if count is None else count
+        )
+
+    @staticmethod
+    def _check_sendfile_params(sock, file, offset, count):
+        if "b" not in getattr(file, "mode", "b"):
+            raise ValueError("file should be opened in binary mode")
+        if sock.type != socket.SOCK_STREAM:
+            raise ValueError("only SOCK_STREAM type sockets are supported")
+        if count is not None:
+            if not isinstance(count, int):
+                raise TypeError(f"count must be a positive integer (got {count!r})")
+            if count <= 0:
+                raise ValueError(f"count must be a positive integer (got {count!r})")
+        if offset < 0:
+            raise ValueError(f"offset must be a non-negative integer (got {offset!r})")
+
     # -- shutdown hooks (asyncio.run teardown) ----------------------------
 
     async def shutdown_asyncgens(self):

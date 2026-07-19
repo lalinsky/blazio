@@ -816,6 +816,74 @@ fn loopSockRecv(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyO
     return fut;
 }
 
+// -- sendfile ----------------------------------------------------------------
+
+// Two scratch buffers per op let zio double-buffer the read/send fallback that
+// the io_uring backend uses for NetSendFile (read into one while sending the
+// other).
+const sendfile_buf_size: usize = 128 * 1024;
+
+const SendFileOp = struct {
+    sendfile: ev.NetSendFile,
+    fut: *c.PyObject,
+    rt: *Runtime,
+    bufs: [2][]u8,
+};
+
+fn sendfileDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *SendFileOp = @ptrCast(@alignCast(comp.userdata.?));
+    const outcome: OpOutcome = if (comp.cast(ev.NetSendFile).getResult()) |n|
+        .{ .ok = c.PyLong_FromUnsignedLongLong(@intCast(n)) }
+    else |err|
+        .{ .err = err };
+    _ = finishSockOp(op.fut, outcome);
+    c.Py_DecRef(op.fut);
+    gpa.free(op.bufs[0]);
+    gpa.free(op.bufs[1]);
+    gpa.destroy(op);
+}
+
+/// _sock_sendfile(sock_fd, file_fd, offset, count) -> Future[int bytes sent].
+/// count < 0 means send to EOF.
+fn loopSockSendfile(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
+    const rt = rtOf(self_obj) orelse return closedError();
+    const sock_fd = fdArg(args, 0) orelse return null;
+    const file_fd = fdArg(args, 1) orelse return null;
+    const offset = c.PyLong_AsUnsignedLongLong(c.PyTuple_GetItem(args, 2) orelse return null);
+    if (c.PyErr_Occurred() != null) return null;
+    const count = c.PyLong_AsLongLong(c.PyTuple_GetItem(args, 3) orelse return null);
+    if (c.PyErr_Occurred() != null) return null;
+    const limit: usize = if (count < 0) std.math.maxInt(usize) else @intCast(count);
+
+    const fut = newSockFuture(self_obj) orelse return null;
+    const op = gpa.create(SendFileOp) catch {
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    const buf0 = gpa.alloc(u8, sendfile_buf_size) catch {
+        gpa.destroy(op);
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    const buf1 = gpa.alloc(u8, sendfile_buf_size) catch {
+        gpa.free(buf0);
+        gpa.destroy(op);
+        c.Py_DecRef(fut);
+        return c.PyErr_NoMemory();
+    };
+    op.fut = fut;
+    c.Py_IncRef(fut); // op's ref
+    op.rt = rt;
+    op.bufs = .{ buf0, buf1 };
+    op.sendfile = ev.NetSendFile.init(sock_fd, @intCast(file_fd), offset, limit, op.bufs);
+    op.sendfile.c.callback = sendfileDone;
+    op.sendfile.c.userdata = op;
+    sockExtra(fut).comp = &op.sendfile.c; // arm cancellation before submitting
+    rt.loop.add(&op.sendfile.c);
+    return fut;
+}
+
 // -- sendall -----------------------------------------------------------------
 
 const SendOp = struct {
@@ -1826,6 +1894,7 @@ var loop_methods = [_]c.PyMethodDef{
     .{ .ml_name = "_sock_sendall", .ml_meth = loopSockSendall, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_sendall(fd, data) -> Future[None]" },
     .{ .ml_name = "_sock_connect", .ml_meth = loopSockConnect, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_connect(fd, host, port) -> Future[None]" },
     .{ .ml_name = "_sock_accept", .ml_meth = loopSockAccept, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_accept(fd) -> Future[int]" },
+    .{ .ml_name = "_sock_sendfile", .ml_meth = loopSockSendfile, .ml_flags = c.METH_VARARGS, .ml_doc = "_sock_sendfile(sock_fd, file_fd, offset, count) -> Future[int]" },
     .{ .ml_name = "_make_transport", .ml_meth = loopMakeTransport, .ml_flags = c.METH_VARARGS, .ml_doc = "_make_transport(sock, protocol, extra, server) -> Transport" },
     .{ .ml_name = "run_forever", .ml_meth = loopRunForever, .ml_flags = c.METH_NOARGS, .ml_doc = "Run the event loop until stop() is called." },
     .{ .ml_name = "stop", .ml_meth = loopStop, .ml_flags = c.METH_NOARGS, .ml_doc = "Stop the event loop as soon as the current iteration finishes." },
