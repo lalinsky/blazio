@@ -94,7 +94,7 @@ def available_loops():
             loops.append(name)
         except ImportError:
             pass
-    loops.append("zioloop")
+    loops.append("blazio")
     return loops
 
 
@@ -120,9 +120,9 @@ def main():
         print(f"{c:>6} " + " ".join(f"{row[name]:>12,.0f}" for name in loops))
 
     if "uvloop" in loops:
-        print("\nzioloop vs uvloop by concurrency:")
+        print("\nblazio vs uvloop by concurrency:")
         for c in CONCURRENCIES:
-            u, z = table[c].get("uvloop"), table[c].get("zioloop")
+            u, z = table[c].get("uvloop"), table[c].get("blazio")
             if u and z:
                 print(f"  {c:>4} conns: {z / u:.2f}x")
 

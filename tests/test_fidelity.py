@@ -8,11 +8,11 @@ import struct
 
 import pytest
 
-import zioloop
+import blazio
 
 
 def _run(factory):
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         return loop.run_until_complete(factory(loop))
     finally:
@@ -100,7 +100,7 @@ def test_writelines_scatter():
 
 
 def test_stop_before_run_returns():
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     loop.stop()
     loop.run_forever()  # must return, not hang
     loop.close()
@@ -116,7 +116,7 @@ def test_dualstack_create_server_host_none():
 
 
 def test_dns_numeric_fast_path_skips_executor():
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     calls = []
     orig = loop.run_in_executor
     loop.run_in_executor = lambda *a, **k: (calls.append(1), orig(*a, **k))[1]
@@ -133,10 +133,10 @@ def test_dns_numeric_fast_path_skips_executor():
 
 
 def test_cross_loop_guard():
-    outer = zioloop.new_event_loop()
+    outer = blazio.new_event_loop()
 
     async def run():
-        inner = zioloop.new_event_loop()
+        inner = blazio.new_event_loop()
         try:
             with pytest.raises(RuntimeError):
                 inner.run_forever()  # another loop already running

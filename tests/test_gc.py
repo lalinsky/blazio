@@ -5,11 +5,11 @@ would leak."""
 import gc
 import weakref
 
-import zioloop
+import blazio
 
 
 def test_handle_is_gc_tracked():
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         h = loop.call_soon(lambda: None)
         assert gc.is_tracked(h), "Handle should be GC-tracked"
@@ -19,7 +19,7 @@ def test_handle_is_gc_tracked():
 
 
 def test_cycle_through_handle_is_collected():
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         def cb(container):
             pass
@@ -44,7 +44,7 @@ def test_cycle_through_handle_is_collected():
 
 
 def test_no_leak_under_churn():
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         gc.collect()
         before = len(gc.get_objects())

@@ -6,7 +6,7 @@ the cyclic garbage collector.
 import asyncio
 import gc
 
-import zioloop
+import blazio
 
 
 def test_transport_cycle_is_collectable():
@@ -28,7 +28,7 @@ def test_transport_cycle_is_collectable():
         server.close()
         await server.wait_closed()
 
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         loop.run_until_complete(main())
     finally:

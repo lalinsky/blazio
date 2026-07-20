@@ -512,6 +512,6 @@ class _OpenContext:
 
 def open(file, mode="r", buffering=-1, encoding=None, errors=None,
          newline=None, closefd=True, opener=None):
-    """Open a file for async I/O on the running zioloop. Signature mirrors
+    """Open a file for async I/O on the running blazio. Signature mirrors
     aiofiles.open()/builtins.open(); returns an awaitable async-context-manager."""
     return _OpenContext(file, mode, encoding, errors, newline, closefd)

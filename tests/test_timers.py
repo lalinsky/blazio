@@ -1,7 +1,7 @@
 import asyncio
 import time
 
-import zioloop
+import blazio
 
 
 def test_sleep_duration():
@@ -10,7 +10,7 @@ def test_sleep_duration():
         await asyncio.sleep(0.05)
         return loop.time() - t0
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         elapsed = loop.run_until_complete(main())
     finally:
@@ -22,7 +22,7 @@ def test_sleep_returns_value():
     async def main():
         return await asyncio.sleep(0.01, result="done")
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == "done"
     finally:
@@ -40,7 +40,7 @@ def test_call_later_ordering():
         loop.call_later(0.05, lambda: fut.set_result(None))
         await fut
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         loop.run_until_complete(main())
     finally:
@@ -57,7 +57,7 @@ def test_timeout_cancels_timer():
     async def main():
         return await asyncio.wait_for(quick(), timeout=5.0)
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == 7
     finally:
@@ -75,7 +75,7 @@ def test_wait_for_timeout_fires():
             return "timed_out"
         return "no"
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == "timed_out"
     finally:

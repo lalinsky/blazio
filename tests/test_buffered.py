@@ -5,7 +5,7 @@ per-read bytes allocation). This is also what lets SSLProtocol plug in directly.
 
 import asyncio
 
-import zioloop
+import blazio
 
 
 class BufferedEcho(asyncio.BufferedProtocol):
@@ -49,7 +49,7 @@ def test_buffered_protocol_echo():
         await srv.wait_closed()
         return result["server"].get_buffer_calls
 
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
         calls = loop.run_until_complete(main(loop))

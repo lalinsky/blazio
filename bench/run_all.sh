@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run the three HTTP benchmarks (plain raw-socket, aiohttp, uvicorn) across all
 # available loops and collect results + teardown-error counts.
-cd /home/lukas/projects/zioloop
+cd /home/lukas/projects/blazio
 export PYTHONPATH=python
 PY=.venv/bin/python
 OUT=/tmp/bench_all_out.txt

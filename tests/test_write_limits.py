@@ -6,11 +6,11 @@ import socket
 
 import pytest
 
-import zioloop
+import blazio
 
 
 def _run(factory):
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         return loop.run_until_complete(factory(loop))
     finally:

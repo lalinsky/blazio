@@ -27,7 +27,7 @@ async def serve(body):
 def main():
     name = sys.argv[1]; body = int(sys.argv[2]) if len(sys.argv)>2 else 1024
     if name=="uvloop": import uvloop; asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-    elif name=="zioloop": import zioloop; asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    elif name=="blazio": import blazio; asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     elif name!="asyncio": raise SystemExit(name)
     try: asyncio.run(serve(body))
     except KeyboardInterrupt: pass

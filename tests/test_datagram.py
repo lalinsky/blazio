@@ -3,7 +3,7 @@ our add_reader/add_writer."""
 
 import asyncio
 
-import zioloop
+import blazio
 
 
 class Echo(asyncio.DatagramProtocol):
@@ -24,7 +24,7 @@ class Collect(asyncio.DatagramProtocol):
 
 
 def _run(factory):
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         return loop.run_until_complete(factory(loop))
     finally:

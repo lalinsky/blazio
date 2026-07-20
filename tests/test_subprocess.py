@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-import zioloop
+import blazio
 from asyncio.subprocess import PIPE
 
 pytestmark = pytest.mark.skipif(
@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _run(coro_factory):
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
         return loop.run_until_complete(coro_factory())

@@ -1,6 +1,6 @@
 """aiohttp server for the benchmark, run as a subprocess on a chosen loop.
 
-    python bench/aiohttp_server.py <asyncio|uvloop|rsloop|zioloop> [body_bytes]
+    python bench/aiohttp_server.py <asyncio|uvloop|rsloop|blazio> [body_bytes]
 
 Unlike http_server.py (raw sockets), this drives the full aiohttp stack on top
 of the loop's Transport/Protocol layer — a realistic ecosystem workload. Binds
@@ -41,9 +41,9 @@ def main():
     elif name == "rsloop":
         import rsloop
         asyncio.set_event_loop_policy(rsloop.EventLoopPolicy())
-    elif name == "zioloop":
-        import zioloop
-        asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    elif name == "blazio":
+        import blazio
+        asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     elif name != "asyncio":
         raise SystemExit(f"unknown loop: {name}")
     try:

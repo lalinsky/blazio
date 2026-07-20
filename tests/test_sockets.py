@@ -1,11 +1,11 @@
-"""End-to-end socket test: an echo server AND client, both on zioloop,
+"""End-to-end socket test: an echo server AND client, both on blazio,
 exercising sock_accept / sock_recv / sock_sendall / sock_connect over ev Net
 completions."""
 
 import asyncio
 import socket
 
-import zioloop
+import blazio
 
 
 async def handle(loop, conn):
@@ -54,7 +54,7 @@ async def main():
 
 
 def test_echo():
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     try:
         assert asyncio.run(main()) == "ok"
     finally:

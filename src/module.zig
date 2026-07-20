@@ -1,4 +1,4 @@
-//! zioloop: a CPython asyncio event loop backed by zio.ev (io_uring/epoll).
+//! blazio: a CPython asyncio event loop backed by zio.ev (io_uring/epoll).
 //!
 //! The native object owns a standalone `ev.Loop` (no zio fiber runtime) and
 //! runs single-threaded on the Python/GIL thread: we drive `ev.Loop.tick()`
@@ -8,7 +8,7 @@
 //! This file implements the hot path (call_soon, the ready-queue drain,
 //! run_forever). The non-hot asyncio-compat glue (run_until_complete,
 //! create_task, create_future, exception handling) lives in the Python
-//! `EventLoop` subclass in python/zioloop/_loop.py.
+//! `EventLoop` subclass in python/blazio/_loop.py.
 
 const std = @import("std");
 const zio = @import("zio");
@@ -29,7 +29,7 @@ const c = @cImport({
 /// libc allocator: we already link libc for CPython, and it's thread-safe.
 const gpa = std.heap.c_allocator;
 
-// Module-level globals, initialized in PyInit__zioloop.
+// Module-level globals, initialized in PyInit__blazio.
 var handle_type: ?*c.PyObject = null; // our native Handle type
 var str_create_future: ?*c.PyObject = null; // interned "create_future"
 var str_set_result: ?*c.PyObject = null; // interned "set_result"
@@ -329,7 +329,7 @@ var handle_slots = [_]c.PyType_Slot{
 };
 
 var handle_spec = c.PyType_Spec{
-    .name = "_zioloop.Handle",
+    .name = "_blazio.Handle",
     .basicsize = @sizeOf(HandleObject),
     .itemsize = 0,
     .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_HAVE_GC,
@@ -769,7 +769,7 @@ var sockfuture_slots = [_]c.PyType_Slot{
 };
 
 var sockfuture_spec = c.PyType_Spec{
-    .name = "_zioloop.SockFuture",
+    .name = "_blazio.SockFuture",
     .basicsize = 0, // computed at init from asyncio.Future's tp_basicsize
     .itemsize = 0,
     .flags = c.Py_TPFLAGS_DEFAULT, // GC-ness inherited from the Future base
@@ -1290,13 +1290,13 @@ fn loopSockAccept(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.P
 //
 // Positional (pread/pwrite) and streaming (read/write) file ops over the
 // ev.File* completions, plus open/close/fsync/truncate/size. The Python file
-// object (zioloop.open) drives them: seekable files use positional ops with a
+// object (blazio.open) drives them: seekable files use positional ops with a
 // tracked offset, pipes/ttys use the streaming ops. Ops a backend can't do
 // natively run on the loop's thread pool, so the same API works on io_uring,
 // kqueue, and IOCP. Every op reuses the SockFuture cancellation machinery.
 // ---------------------------------------------------------------------------
 
-// _file_open flag bits (mirrored in python/zioloop/_file.py).
+// _file_open flag bits (mirrored in python/blazio/_file.py).
 const file_flag_create = 1;
 const file_flag_read = 2;
 const file_flag_write = 4;
@@ -2510,7 +2510,7 @@ var transport_slots = [_]c.PyType_Slot{
 };
 
 var transport_spec = c.PyType_Spec{
-    .name = "_zioloop.Transport",
+    .name = "_blazio.Transport",
     .basicsize = @sizeOf(TransportObject),
     .itemsize = 0,
     .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_HAVE_GC,
@@ -2790,7 +2790,7 @@ var loop_slots = [_]c.PyType_Slot{
 };
 
 var loop_spec = c.PyType_Spec{
-    .name = "_zioloop.Loop",
+    .name = "_blazio.Loop",
     .basicsize = @sizeOf(LoopObject),
     .itemsize = 0,
     .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_BASETYPE,
@@ -2803,7 +2803,7 @@ var module_methods = [_]c.PyMethodDef{
 
 var moduledef = c.PyModuleDef{
     .m_base = .{},
-    .m_name = "_zioloop",
+    .m_name = "_blazio",
     .m_doc = "zio.ev-backed asyncio event loop (native extension).",
     .m_size = -1,
     .m_methods = &module_methods,
@@ -2882,7 +2882,7 @@ fn initGlobals() bool {
     return true;
 }
 
-export fn PyInit__zioloop() callconv(.c) ?*c.PyObject {
+export fn PyInit__blazio() callconv(.c) ?*c.PyObject {
     const m = c.PyModule_Create2(&moduledef, c.PYTHON_API_VERSION) orelse return null;
 
     if (!initGlobals()) {

@@ -4,7 +4,7 @@ speed isn't coming from skipping the per-callback context copy."""
 import asyncio
 import contextvars
 
-import zioloop
+import blazio
 
 cv = contextvars.ContextVar("cv")
 
@@ -25,7 +25,7 @@ def test_call_soon_context_isolation():
         await fut
         seen.append(cv.get())  # still "outer" if the copy was isolated
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         loop.run_until_complete(main())
     finally:
@@ -49,7 +49,7 @@ def test_explicit_context_is_used():
         loop.call_soon(cb, context=ctx)  # run in the provided context
         await fut
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         loop.run_until_complete(main())
     finally:
@@ -65,7 +65,7 @@ def test_task_context_inheritance():
         cv.set("parent")
         return await asyncio.gather(child(), child())
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         got = loop.run_until_complete(main())
     finally:

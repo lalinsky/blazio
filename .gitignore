@@ -10,4 +10,4 @@ zig-cache/
 .zig-cache/
 
 # Native extension (built by `zig build`)
-python/zioloop/_zioloop.so
+python/blazio/_blazio.so

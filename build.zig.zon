@@ -1,7 +1,7 @@
 .{
-    .name = .zioloop,
+    .name = .blazio,
     .version = "0.0.0",
-    .fingerprint = 0x61f62ce7ce3f84c6,
+    .fingerprint = 0x1bf24479ee6fb863,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .zio = .{ .path = "../zio" },
@@ -12,5 +12,6 @@
         "src",
         "python",
         "README.md",
+        "LICENSE",
     },
 }

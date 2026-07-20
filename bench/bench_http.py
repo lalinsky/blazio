@@ -1,5 +1,5 @@
 """Real HTTP benchmark: drive each loop's keep-alive server with `wrk` and
-report requests/sec plus p50/p99 latency, swept over connection counts.
+report requests/sec plus p50/p90/p99 latency, swept over connection counts.
 
     PYTHONPATH=python .venv/bin/python bench/bench_http.py
 
@@ -7,6 +7,9 @@ Requires `wrk` on PATH. The server (bench/http_server.py) runs in its own
 subprocess on the loop under test; wrk is an external, compiled load generator
 holding `-c` keep-alive connections, so this is a realistic measurement with
 honest latency distributions.
+
+Each run is preceded by a settle delay (SETTLE) so residue from the previous run
+(TIME_WAIT sockets, CPU frequency ramp, teardown) doesn't bleed into the next.
 """
 
 import os
@@ -26,6 +29,7 @@ CONNS = [10, 100, 500]
 # concurrency report a p99 dominated by that ramp, not steady state.
 DURATION = 20
 BODY = 1024
+SETTLE = 30  # seconds to wait before each run
 
 
 def to_ms(s):
@@ -70,18 +74,17 @@ def run_wrk(port, conns, duration):
         m = re.search(rf"^\s+{p}%\s+([\d.]+\w+)", out, re.M)
         return to_ms(m.group(1)) if m else float("nan")
 
-    return (float(rps.group(1)) if rps else float("nan"), pct(50), pct(99))
+    return (float(rps.group(1)) if rps else float("nan"), pct(50), pct(90), pct(99))
 
 
 def available_loops():
     loops = ["asyncio"]
-    for name in ("uvloop", "rsloop"):
-        try:
-            __import__(name)
-            loops.append(name)
-        except ImportError:
-            pass
-    loops.append("zioloop")
+    try:
+        __import__("uvloop")
+        loops.append("uvloop")
+    except ImportError:
+        pass
+    loops.append("blazio")
     return loops
 
 
@@ -92,19 +95,20 @@ def main():
     print(f"server={SERVER}  {BODY}B body, {DURATION}s/run\n")
     for conns in CONNS:
         print(f"=== {conns} connections ===")
-        print(f"{'loop':>10} {'req/s':>12} {'p50 ms':>9} {'p99 ms':>9}")
+        print(f"{'loop':>10} {'req/s':>12} {'p50 ms':>9} {'p90 ms':>9} {'p99 ms':>9}")
         rps_by_loop = {}
         for name in loops:
             p, port = start_server(name)
             try:
-                rps, p50, p99 = run_wrk(port, conns, DURATION)
+                time.sleep(SETTLE)  # let the machine settle before measuring
+                rps, p50, p90, p99 = run_wrk(port, conns, DURATION)
             finally:
                 p.terminate()
                 p.wait()
             rps_by_loop[name] = rps
-            print(f"{name:>10} {rps:>12,.0f} {p50:>9.2f} {p99:>9.2f}")
-        if "uvloop" in rps_by_loop and "zioloop" in rps_by_loop:
-            print(f"  zioloop vs uvloop: {rps_by_loop['zioloop'] / rps_by_loop['uvloop']:.2f}x")
+            print(f"{name:>10} {rps:>12,.0f} {p50:>9.2f} {p90:>9.2f} {p99:>9.2f}")
+        if "uvloop" in rps_by_loop and "blazio" in rps_by_loop:
+            print(f"  blazio vs uvloop: {rps_by_loop['blazio'] / rps_by_loop['uvloop']:.2f}x")
         print()
 
 

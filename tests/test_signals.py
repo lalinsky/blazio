@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-import zioloop
+import blazio
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="signal handlers are Unix-only (as in stdlib asyncio)"
@@ -44,7 +44,7 @@ def test_signal_dispatch_and_wakeup():
         assert loop.remove_signal_handler(signal.SIGUSR1) is True
         return got
 
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         got = loop.run_until_complete(main())
     finally:
@@ -63,7 +63,7 @@ def test_signal_handler_args():
         loop.remove_signal_handler(signal.SIGUSR2)
         return seen
 
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         seen = loop.run_until_complete(main())
     finally:
@@ -72,7 +72,7 @@ def test_signal_handler_args():
 
 
 def test_remove_returns_false_when_absent():
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         assert loop.remove_signal_handler(signal.SIGUSR1) is False
     finally:
@@ -80,7 +80,7 @@ def test_remove_returns_false_when_absent():
 
 
 def test_add_signal_handler_requires_main_thread():
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     err = []
 
     def worker():
@@ -97,7 +97,7 @@ def test_add_signal_handler_requires_main_thread():
 
 
 def test_invalid_signal_rejected():
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         with pytest.raises(ValueError):
             loop.add_signal_handler(999999, lambda: None)

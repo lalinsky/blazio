@@ -4,7 +4,7 @@ and a custom exception handler is honored."""
 
 import asyncio
 
-import zioloop
+import blazio
 
 
 def test_callback_exception_goes_to_handler():
@@ -13,7 +13,7 @@ def test_callback_exception_goes_to_handler():
     def handler(loop, context):
         caught.append(context)
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     loop.set_exception_handler(handler)
     try:
         def boom():
@@ -33,7 +33,7 @@ def test_callback_exception_goes_to_handler():
 
 def test_loop_survives_callback_exception():
     ran_after = []
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     loop.set_exception_handler(lambda l, c: None)  # swallow
     try:
         loop.call_soon(lambda: (_ for _ in ()).throw(RuntimeError("x")))
@@ -49,7 +49,7 @@ def test_coroutine_exception_propagates():
     async def main():
         raise KeyError("nope")
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         try:
             loop.run_until_complete(main())
@@ -62,7 +62,7 @@ def test_coroutine_exception_propagates():
 
 
 def test_closed_loop_rejects_use():
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     loop.close()
     for call in (
         lambda: loop.call_soon(lambda: None),
@@ -83,7 +83,7 @@ def test_call_soon_rejects_coroutine():
     async def coro():
         return 1
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         c = coro()
         try:
@@ -106,7 +106,7 @@ def test_call_soon_rejects_coroutine():
 
 def test_cancelled_callback_does_not_run():
     ran = []
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         h = loop.call_soon(ran.append, "should-not-run")
         h.cancel()

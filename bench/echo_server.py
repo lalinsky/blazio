@@ -1,6 +1,6 @@
 """Echo server for the TCP benchmark, run as a subprocess on a chosen loop.
 
-    python bench/echo_server.py <asyncio|uvloop|rsloop|zioloop>
+    python bench/echo_server.py <asyncio|uvloop|rsloop|blazio>
 
 Binds 127.0.0.1:0, prints the chosen port on stdout (one line), then serves
 until killed. The loop under test does only the server side; the load is
@@ -43,9 +43,9 @@ def make_loop(name):
     if name == "rsloop":
         import rsloop
         return rsloop.new_event_loop()
-    if name == "zioloop":
-        import zioloop
-        return zioloop.EventLoop()
+    if name == "blazio":
+        import blazio
+        return blazio.EventLoop()
     raise SystemExit(f"unknown loop: {name}")
 
 

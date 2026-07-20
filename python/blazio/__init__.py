@@ -1,9 +1,9 @@
-"""zioloop: a fast asyncio event loop backed by zio.ev (io_uring/epoll).
+"""blazio: a fast asyncio event loop backed by zio.ev (io_uring/epoll).
 
 Usage:
 
-    import asyncio, zioloop
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    import asyncio, blazio
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     asyncio.run(main())
 
 The hot path (call_soon, ready-queue drain, run_forever, sock_*) is a Zig
@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import asyncio
 
-from . import _zioloop
+from . import _blazio
 from ._file import open
 from ._loop import EventLoop
 
-__all__ = ["EventLoop", "EventLoopPolicy", "new_event_loop", "open", "_zioloop"]
+__all__ = ["EventLoop", "EventLoopPolicy", "new_event_loop", "open", "_blazio"]
 
 
 def new_event_loop() -> EventLoop:
@@ -26,7 +26,7 @@ def new_event_loop() -> EventLoop:
 
 
 class EventLoopPolicy(asyncio.DefaultEventLoopPolicy):
-    """Event loop policy that creates zioloop event loops."""
+    """Event loop policy that creates blazio event loops."""
 
     def new_event_loop(self) -> EventLoop:
         return EventLoop()

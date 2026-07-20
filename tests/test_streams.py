@@ -4,7 +4,7 @@ surface: if these work, most asyncio networking code does."""
 
 import asyncio
 
-import zioloop
+import blazio
 
 
 def test_streams_echo():
@@ -39,7 +39,7 @@ def test_streams_echo():
         await server.wait_closed()
         return "ok"
 
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     try:
         assert asyncio.run(main()) == "ok"
     finally:
@@ -82,7 +82,7 @@ def test_protocol_transport_contract():
         await server.wait_closed()
         return "ok"
 
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     try:
         assert asyncio.run(main()) == "ok"
     finally:
@@ -106,7 +106,7 @@ def test_serve_forever_cancellable():
             pass
         return "ok"
 
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     try:
         assert asyncio.run(main()) == "ok"
     finally:

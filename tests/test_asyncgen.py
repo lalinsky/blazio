@@ -4,7 +4,7 @@ shutdown_asyncgens (called by asyncio.run on teardown)."""
 import asyncio
 import gc
 
-import zioloop
+import blazio
 
 
 def test_shutdown_asyncgens_finalizes():
@@ -23,7 +23,7 @@ def test_shutdown_asyncgens_finalizes():
         assert await g.__anext__() == 1  # firstiter -> tracked, suspended
         held.append(g)                    # keep alive & unclosed
 
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     try:
         asyncio.run(main())  # runs shutdown_asyncgens on teardown
     finally:
@@ -47,7 +47,7 @@ def test_finalizer_hook_on_gc():
         gc.collect()          # drop -> finalizer hook schedules aclose()
         await asyncio.sleep(0.05)
 
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     try:
         asyncio.run(main())
     finally:

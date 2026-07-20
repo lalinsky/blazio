@@ -1,6 +1,6 @@
 """TLS over the native transport, via the stdlib SSLProtocol bridge.
 
-Exercises both directions on zioloop: a TLS server (create_server/start_server
+Exercises both directions on blazio: a TLS server (create_server/start_server
 ssl=) and a TLS client (create_connection/open_connection ssl=).
 """
 
@@ -11,7 +11,7 @@ import subprocess
 
 import pytest
 
-import zioloop
+import blazio
 
 
 @pytest.fixture(scope="module")
@@ -70,7 +70,7 @@ def test_tls_roundtrip(certs):
         await server.wait_closed()
         return resp
 
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         resp = loop.run_until_complete(main())
     finally:
@@ -95,7 +95,7 @@ def test_tls_client_rejects_bad_cert(certs):
             server.close()
             await server.wait_closed()
 
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         loop.run_until_complete(main())
     finally:

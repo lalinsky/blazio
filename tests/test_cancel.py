@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import socket
 
-import zioloop
+import blazio
 
 
 @contextlib.contextmanager
@@ -40,7 +40,7 @@ def test_cancelled_recv_does_not_consume_data():
             await loop.sock_sendall(a, b"payload")
             return await asyncio.wait_for(loop.sock_recv(b, 100), timeout=1.0)
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == b"payload"
     finally:
@@ -71,7 +71,7 @@ def test_cancel_blocked_recv_delivers_cancellederror():
                 await t
         return "ok"
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == "ok"
     finally:
@@ -89,7 +89,7 @@ def test_wait_for_timeout_cancels_recv():
                 return "timed_out"
             return "no"
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == "timed_out"
     finally:
@@ -108,7 +108,7 @@ def test_sock_future_is_future_subclass():
             assert (await fut) == b"hi"
         return "ok"
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == "ok"
     finally:
@@ -125,7 +125,7 @@ def test_unawaited_sock_recv_submits_no_op():
             coro.close()  # discard without running it
         return "ok"
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == "ok"
     finally:

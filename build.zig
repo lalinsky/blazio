@@ -27,22 +27,22 @@ pub fn build(b: *std.Build) void {
     mod.addImport("zio", zio_mod);
     mod.addIncludePath(.{ .cwd_relative = python_include });
 
-    // CPython extension module: a shared library named `_zioloop.so`.
+    // CPython extension module: a shared library named `_blazio.so`.
     // We do NOT link libpython; its symbols are resolved from the interpreter
     // at import time, so we allow undefined symbols in the shared object.
     const lib = b.addLibrary(.{
-        .name = "_zioloop",
+        .name = "_blazio",
         .root_module = mod,
         .linkage = .dynamic,
     });
     lib.linker_allow_shlib_undefined = true;
 
-    // Install as `_zioloop.so` (no `lib` prefix) so CPython can import it,
-    // dropped straight into the python package dir for `import zioloop`.
+    // Install as `_blazio.so` (no `lib` prefix) so CPython can import it,
+    // dropped straight into the python package dir for `import blazio`.
     const install = b.addInstallFileWithDir(
         lib.getEmittedBin(),
-        .{ .custom = "../python/zioloop" },
-        "_zioloop.so",
+        .{ .custom = "../python/blazio" },
+        "_blazio.so",
     );
     b.getInstallStep().dependOn(&install.step);
 }

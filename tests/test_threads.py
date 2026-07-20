@@ -7,7 +7,7 @@ import asyncio
 import threading
 import time
 
-import zioloop
+import blazio
 
 
 def test_run_in_executor_blocking_call():
@@ -21,7 +21,7 @@ def test_run_in_executor_blocking_call():
         # still run and deliver the result. Deadlocks if the GIL isn't released.
         return await loop.run_in_executor(None, blocking, 21)
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == 42
     finally:
@@ -32,7 +32,7 @@ def test_to_thread():
     async def main():
         return await asyncio.to_thread(lambda: sum(range(1000)))
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == 499500
     finally:
@@ -53,7 +53,7 @@ def test_call_soon_threadsafe_from_thread():
         threading.Thread(target=worker).start()
         return await fut
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == "from-thread"
     finally:
@@ -68,7 +68,7 @@ def test_many_concurrent_executor_calls():
         )
         return results
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == [i * i for i in range(20)]
     finally:

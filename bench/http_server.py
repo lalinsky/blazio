@@ -1,6 +1,6 @@
 """Minimal keep-alive HTTP/1.1 server for benchmarking, on a chosen loop.
 
-    python bench/http_server.py <asyncio|uvloop|rsloop|zioloop> [body_bytes]
+    python bench/http_server.py <asyncio|uvloop|rsloop|blazio> [body_bytes]
 
 It does the least possible to be a real HTTP server an external tool (wrk, ab,
 hey) can hammer: per connection, read until the blank line that ends the request
@@ -67,9 +67,9 @@ def make_loop(name):
     if name == "rsloop":
         import rsloop
         return rsloop.new_event_loop()
-    if name == "zioloop":
-        import zioloop
-        return zioloop.EventLoop()
+    if name == "blazio":
+        import blazio
+        return blazio.EventLoop()
     raise SystemExit(f"unknown loop: {name}")
 
 

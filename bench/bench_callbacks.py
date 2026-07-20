@@ -1,8 +1,7 @@
 """Callback-dispatch throughput: how many call_soon+drain cycles per second.
 
-This is the one axis M1-M3 already supports (no sockets). It measures the
-native hot path (call_soon -> ready queue -> drain) against stock asyncio and
-uvloop. Run with the project venv:
+It measures the native hot path (call_soon -> ready queue -> drain) against
+stock asyncio and uvloop, with no sockets involved. Run with the project venv:
 
     PYTHONPATH=python .venv/bin/python bench/bench_callbacks.py
 """
@@ -47,9 +46,9 @@ def make_rsloop():
     return rsloop.new_event_loop()
 
 
-def make_zioloop():
-    import zioloop
-    return zioloop.EventLoop()
+def make_blazio():
+    import blazio
+    return blazio.EventLoop()
 
 
 def main():
@@ -57,7 +56,7 @@ def main():
         ("asyncio", make_asyncio),
         ("uvloop", make_uvloop),
         ("rsloop", make_rsloop),
-        ("zioloop", make_zioloop),
+        ("blazio", make_blazio),
     ]
     results = {}
     for name, factory in loops:
@@ -71,10 +70,10 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"{name:10s} FAILED: {e!r}")
 
-    z = results.get("zioloop")
+    z = results.get("blazio")
     for peer in ("uvloop", "rsloop", "asyncio"):
         if z and peer in results:
-            print(f"zioloop vs {peer}: {z / results[peer]:.2f}x")
+            print(f"blazio vs {peer}: {z / results[peer]:.2f}x")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ dropping refs) instead of leaking.
 
 import asyncio
 
-import zioloop
+import blazio
 
 
 def _open_connections(n):
@@ -23,7 +23,7 @@ def _open_connections(n):
         await asyncio.sleep(0.1)  # let the server accept them
         return server
 
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     loop.run_until_complete(setup(loop))
     assert not lost  # nothing closed yet
     loop.close()     # drain runs here

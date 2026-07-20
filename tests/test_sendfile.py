@@ -7,7 +7,7 @@ import tempfile
 
 import pytest
 
-import zioloop
+import blazio
 
 
 async def _echo_collect(loop, sock, out):
@@ -21,7 +21,7 @@ async def _echo_collect(loop, sock, out):
 
 
 def _run(coro_factory):
-    loop = zioloop.new_event_loop()
+    loop = blazio.new_event_loop()
     try:
         return loop.run_until_complete(coro_factory(loop))
     finally:

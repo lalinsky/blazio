@@ -1,4 +1,4 @@
-"""Python-side asyncio glue on top of the native ``_zioloop.Loop``.
+"""Python-side asyncio glue on top of the native ``_blazio.Loop``.
 
 The hot path (call_soon, the ready-queue drain, run_forever) lives in the Zig
 extension. The methods here are called at most once per run or per task, so
@@ -18,7 +18,7 @@ import sys
 import traceback
 import weakref
 
-from ._zioloop import Loop as _Loop
+from ._blazio import Loop as _Loop
 from ._ssl import default_client_context, make_ssl_transport
 from ._transport import _Server, _new_transport
 
@@ -419,8 +419,9 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         try:
             fut = self._sock_connect(sock.fileno(), host, int(port))
         except ValueError:
-            # Resolve a hostname to a numeric address first (synchronous for
-            # now; a future milestone routes this through ev's async DNS).
+            # The native connect takes a numeric address; resolve a hostname
+            # first. This path is rarely hit -- callers usually pass an address
+            # already resolved by getaddrinfo().
             infos = socket.getaddrinfo(host, port, sock.family, sock.type, sock.proto)
             _, _, _, _, sockaddr = infos[0]
             fut = self._sock_connect(sock.fileno(), sockaddr[0], int(sockaddr[1]))
@@ -700,7 +701,7 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
             ex.shutdown(wait=False)
 
     def set_debug(self, enabled):
-        # Debug mode is a no-op for now (get_debug() is always False).
+        # Debug mode is not implemented; get_debug() (from BaseEventLoop) stays False.
         pass
 
     # -- exception handling -----------------------------------------------

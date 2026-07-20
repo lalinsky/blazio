@@ -1,12 +1,12 @@
 import asyncio
-import zioloop
+import blazio
 
 
 def test_basic_coroutine():
     async def main():
         return 21 * 2
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == 42
     finally:
@@ -25,7 +25,7 @@ def test_gather_and_sleep0():
         results = await asyncio.gather(*(worker(i) for i in range(1, 6)))
         return results
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         assert loop.run_until_complete(main()) == [1, 2, 3, 4, 5]
     finally:
@@ -48,7 +48,7 @@ def test_call_soon_ordering():
         loop.call_soon(cb, "c")
         await fut
 
-    loop = zioloop.EventLoop()
+    loop = blazio.EventLoop()
     try:
         loop.run_until_complete(main())
     finally:
@@ -61,7 +61,7 @@ def test_policy_run():
         await asyncio.sleep(0)
         return "ok"
 
-    asyncio.set_event_loop_policy(zioloop.EventLoopPolicy())
+    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
     try:
         assert asyncio.run(main()) == "ok"
     finally:

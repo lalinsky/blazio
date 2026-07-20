@@ -1,6 +1,6 @@
 """Wiring for the native (Zig) Transport plus the Server object.
 
-The transport itself (`_zioloop.Transport`) lives in the extension: it drives a
+The transport itself (`_blazio.Transport`) lives in the extension: it drives a
 read loop with ev NetRecv completions (delivering protocol.data_received
 straight from the completion, no per-read coroutine) and a write loop with
 NetSend + a synchronous-send fast path. Here we just build the extra-info dict
