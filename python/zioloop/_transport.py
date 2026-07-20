@@ -44,16 +44,25 @@ def _new_transport(loop, sock, protocol, waiter=None, server=None):
         "peername": _safe(sock.getpeername),
     }
     transport = loop._make_transport(sock, protocol, extra, server)
-    loop.call_soon(protocol.connection_made, transport)
-    loop.call_soon(transport._start_reading)
-    if waiter is not None:
-        loop.call_soon(_set_result_unless_cancelled, waiter, None)
+    # One scheduling hop instead of three: connection_made, start-reading and
+    # the connect waiter all run in a single callback. uvloop does this setup
+    # natively (in Cython); batching the call_soon here removes two Handle
+    # allocations + dispatches per connection, which shows up under churn.
+    loop.call_soon(_start_transport, protocol, transport, waiter)
     return transport
 
 
-def _set_result_unless_cancelled(fut, result):
-    if not fut.cancelled():
-        fut.set_result(result)
+def _start_transport(protocol, transport, waiter):
+    try:
+        protocol.connection_made(transport)
+        transport._start_reading()
+    except BaseException as exc:
+        if waiter is not None and not waiter.cancelled():
+            waiter.set_exception(exc)
+        transport.close()
+        return
+    if waiter is not None and not waiter.cancelled():
+        waiter.set_result(None)
 
 
 class _Server(asyncio.AbstractServer):
