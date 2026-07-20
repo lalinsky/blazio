@@ -28,10 +28,10 @@ jobs:
         env:
           BLAZIO_ZIG_OPTIMIZE: ReleaseSafe
         run: |
-          python -m pip install --upgrade pip "setuptools>=77" pytest
+          python -m pip install --upgrade pip "setuptools>=77" pytest pytest-timeout
           python -m pip install . --no-build-isolation
       - name: Run tests
-        run: python -m pytest tests/ -q
+        run: python -m pytest tests/ -q --timeout=60
 
   wheel:
     name: wheel
