@@ -11,6 +11,7 @@
 //! `EventLoop` subclass in python/blazio/_loop.py.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zio = @import("zio");
 const ev = zio.ev;
 const Timeout = zio.Timeout;
@@ -28,6 +29,31 @@ const c = @cImport({
 
 /// libc allocator: we already link libc for CPython, and it's thread-safe.
 const gpa = std.heap.c_allocator;
+
+const is_windows = builtin.os.tag == .windows;
+
+// Python passes OS fds/handles as plain ints. On POSIX zio's fd_t/handle types
+// are ints; on Windows they are SOCKET/HANDLE pointers. These convert between
+// the two. NOTE: reinterpreting an int as a Windows FILE or PROCESS handle is
+// only valid for sockets; sendfile (file) and subprocess (process) on Windows
+// still need _get_osfhandle / OpenProcess, which are not wired up yet.
+inline fn handleFromInt(comptime T: type, v: anytype) T {
+    return if (is_windows) @ptrFromInt(@as(usize, @intCast(v))) else @intCast(v);
+}
+inline fn intFromHandle(fd: anytype) u64 {
+    return if (is_windows) @intFromPtr(fd) else @intCast(fd);
+}
+// Advance an iovec/iovec_const into a partially-consumed buffer, using the
+// right field names (`base` on POSIX, `buf` on Windows' WSABUF).
+inline fn iovAdvance(iov: anytype, n: usize) void {
+    if (is_windows) {
+        iov.buf += n;
+        iov.len -= @intCast(n);
+    } else {
+        iov.base += n;
+        iov.len -= n;
+    }
+}
 
 // Module-level globals, initialized in PyInit__blazio.
 var handle_type: ?*c.PyObject = null; // our native Handle type
@@ -781,7 +807,7 @@ fn fdArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?osnet.fd_t {
     const obj = c.PyTuple_GetItem(args, idx) orelse return null;
     const v = c.PyLong_AsLong(obj);
     if (v == -1 and c.PyErr_Occurred() != null) return null;
-    return @intCast(v);
+    return handleFromInt(osnet.fd_t, v);
 }
 
 /// What a completed op's typed result maps to. `.ok` carries an owned Python
@@ -905,7 +931,7 @@ const PollOp = struct {
 };
 
 fn pollKey(fd: osnet.fd_t, is_write: bool) u64 {
-    return (@as(u64, @intCast(fd)) << 1) | @intFromBool(is_write);
+    return (intFromHandle(fd) << 1) | @intFromBool(is_write);
 }
 
 fn pollOpFree(op: *PollOp) void {
@@ -1045,7 +1071,7 @@ fn loopSockSendfile(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c
     c.Py_IncRef(fut); // op's ref
     op.rt = rt;
     op.bufs = .{ buf0, buf1 };
-    op.sendfile = ev.NetSendFile.init(sock_fd, @intCast(file_fd), offset, limit, op.bufs);
+    op.sendfile = ev.NetSendFile.init(sock_fd, handleFromInt(zfs.fd_t, file_fd), offset, limit, op.bufs);
     op.sendfile.c.callback = sendfileDone;
     op.sendfile.c.userdata = op;
     sockExtra(fut).comp = &op.sendfile.c; // arm cancellation before submitting
@@ -1089,7 +1115,7 @@ fn loopWaitPid(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyOb
     op.fut = fut;
     c.Py_IncRef(fut); // op's ref
     op.rt = rt;
-    op.wait = ev.ProcessWait.init(@intCast(pid_l));
+    op.wait = ev.ProcessWait.init(handleFromInt(ev.ProcessWait.ProcessHandle, pid_l));
     op.wait.c.callback = waitDone;
     op.wait.c.userdata = op;
     sockExtra(fut).comp = &op.wait.c; // arm cancellation before submitting
@@ -1254,10 +1280,10 @@ fn acceptDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
         // If we're cancelling, close the accepted connection instead of
         // handing it to a future that will never see it.
         if (sockExtra(op.fut).cancel_requested) {
-            _ = std.c.close(handle);
+            osnet.close(handle);
             break :blk .{ .ok = null };
         }
-        break :blk .{ .ok = c.PyLong_FromLong(@intCast(handle)) };
+        break :blk .{ .ok = c.PyLong_FromLong(@intCast(intFromHandle(handle))) };
     } else |err| .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
     c.Py_DecRef(op.fut);
@@ -1924,7 +1950,7 @@ fn transportEof(st: *TransportState) void {
 // -- writing -----------------------------------------------------------------
 
 fn rawShutdownWrite(fd: osnet.fd_t) void {
-    _ = std.c.shutdown(@intCast(fd), 1); // SHUT_WR
+    osnet.shutdown(fd, .send) catch {};
 }
 
 // Cap iovecs per NetSend at the kernel's IOV_MAX; any overflow rides the next
@@ -1962,8 +1988,7 @@ fn transportConsumeSent(st: *TransportState, n_sent: usize) void {
         i += 1;
     }
     if (i < iovs.len and remaining > 0) {
-        iovs[i].base += remaining; // advance into the partially-sent buffer
-        iovs[i].len -= remaining;
+        iovAdvance(&iovs[i], remaining); // advance into the partially-sent buffer
         st.buffered -= remaining;
     }
     if (i > 0) {
@@ -2199,7 +2224,8 @@ fn transportWrite(self_obj: ?*c.PyObject, data: ?*c.PyObject) callconv(.c) ?*c.P
     }
 
     // Keep the buffer pinned (no copy); released once the bytes are sent.
-    const iov = iovec_const{ .base = @ptrCast(view.buf.?), .len = len };
+    const iov_base: [*]const u8 = @ptrCast(view.buf.?);
+    const iov = osnet.iovecConstFromSlice(iov_base[0..len]);
     st.out_iov.append(gpa, iov) catch {
         c.PyBuffer_Release(&view);
         return c.PyErr_NoMemory();
@@ -2558,7 +2584,7 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
         .sockobj = sock,
         .extra = extra,
         .server = server_ref,
-        .fd = @intCast(fd_l),
+        .fd = handleFromInt(osnet.fd_t, fd_l),
         .recv_buf = buf,
     };
     self.st = st;
