@@ -4,7 +4,10 @@
     .fingerprint = 0x1bf24479ee6fb863,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .zio = .{ .path = "../zio" },
+        .zio = .{
+            .url = "git+https://github.com/lalinsky/zio#850570deda3c820bd55113c16eff799a80e6266b",
+            .hash = "zio-0.16.0-xHbVVPELIwCMMpPvBWvnXZGW2MHdSoL_hbIzdc36t7Ty",
+        },
     },
     .paths = .{
         "build.zig",
