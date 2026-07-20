@@ -267,7 +267,7 @@ fn handleDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
         return;
     }
     const tp = c.Py_TYPE(self_obj);
-    const free_fn: c.freefunc = @ptrCast(c.PyType_GetSlot(tp, c.Py_tp_free));
+    const free_fn: c.freefunc = @ptrCast(@alignCast(c.PyType_GetSlot(tp, c.Py_tp_free)));
     free_fn.?(self_obj);
     c.Py_DecRef(@ptrCast(tp));
 }
@@ -417,7 +417,7 @@ fn loopDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
     const self: *LoopObject = @ptrCast(@alignCast(self_obj));
     closeRuntime(self);
     const tp = c.Py_TYPE(self_obj);
-    const free_fn: c.freefunc = @ptrCast(c.PyType_GetSlot(tp, c.Py_tp_free));
+    const free_fn: c.freefunc = @ptrCast(@alignCast(c.PyType_GetSlot(tp, c.Py_tp_free)));
     free_fn.?(self_obj);
     c.Py_DecRef(@ptrCast(tp));
 }
@@ -2474,7 +2474,7 @@ fn transportDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
         self.st = null;
     }
     const tp = c.Py_TYPE(self_obj);
-    const free_fn: c.freefunc = @ptrCast(c.PyType_GetSlot(tp, c.Py_tp_free));
+    const free_fn: c.freefunc = @ptrCast(@alignCast(c.PyType_GetSlot(tp, c.Py_tp_free)));
     free_fn.?(self_obj);
     c.Py_DecRef(@ptrCast(tp));
 }
