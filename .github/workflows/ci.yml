@@ -31,6 +31,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip "setuptools>=77" pytest pytest-timeout
           python -m pip install . --no-build-isolation
+      - name: Dump translated Python headers on build failure
+        if: failure()
+        run: |
+          for f in $(find . -name cimport.zig 2>/dev/null); do
+            echo "== $f =="
+            sed -n '150,210p' "$f"
+          done
       - name: Run tests
         run: python -m pytest tests/ -q --timeout=60
 

@@ -810,6 +810,15 @@ fn fdArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?osnet.fd_t {
     return handleFromInt(osnet.fd_t, v);
 }
 
+/// Parse a Python int argument at tuple position `idx` as a raw c_long (for
+/// values that aren't socket fds, e.g. a file descriptor for sendfile).
+fn intArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?c_long {
+    const obj = c.PyTuple_GetItem(args, idx) orelse return null;
+    const v = c.PyLong_AsLong(obj);
+    if (v == -1 and c.PyErr_Occurred() != null) return null;
+    return v;
+}
+
 /// What a completed op's typed result maps to. `.ok` carries an owned Python
 /// value (null means None). `.pending` means the op re-armed itself (sendall's
 /// partial write) and must not be resolved or freed yet.
@@ -1044,7 +1053,7 @@ fn sendfileDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 fn loopSockSendfile(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
     const sock_fd = fdArg(args, 0) orelse return null;
-    const file_fd = fdArg(args, 1) orelse return null;
+    const file_fd = intArg(args, 1) orelse return null;
     const offset = c.PyLong_AsUnsignedLongLong(c.PyTuple_GetItem(args, 2) orelse return null);
     if (c.PyErr_Occurred() != null) return null;
     const count = c.PyLong_AsLongLong(c.PyTuple_GetItem(args, 3) orelse return null);
