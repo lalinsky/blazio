@@ -456,18 +456,28 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         return self._remove_poller(fd, 1)
 
     def add_reader(self, fd, callback, *args):
+        if sys.platform == "win32":
+            raise NotImplementedError("add_reader is not supported on Windows")
         self._add_reader(_fileno(fd), callback, *args)
 
     def remove_reader(self, fd):
         return self._remove_reader(_fileno(fd))
 
     def add_writer(self, fd, callback, *args):
+        if sys.platform == "win32":
+            raise NotImplementedError("add_writer is not supported on Windows")
         self._add_writer(_fileno(fd), callback, *args)
 
     def remove_writer(self, fd):
         return self._remove_writer(_fileno(fd))
 
     async def sock_sendfile(self, sock, file, offset=0, count=None, *, fallback=True):
+        if sys.platform == "win32":
+            # Stubbed on Windows: the native sendfile path needs a real file
+            # HANDLE (not the CRT fd Python hands us). Signal unavailable so
+            # loop.sendfile() falls back to a manual read/write.
+            raise asyncio.SendfileNotAvailableError(
+                "sock_sendfile is not implemented on Windows")
         self._check_sendfile_params(sock, file, offset, count)
         # zio's NetSendFile reads from the fd at `offset` (it doesn't move the
         # file position); count is None -> to EOF, encoded as -1 natively.
@@ -598,6 +608,11 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                                        remote_addr=None, *, family=0, proto=0,
                                        flags=0, reuse_port=None,
                                        allow_broadcast=None, sock=None):
+        if sys.platform == "win32":
+            # The datagram transport is the stdlib selector one, which needs
+            # readiness polling (add_reader); unsupported on Windows.
+            raise NotImplementedError(
+                "create_datagram_endpoint is not supported on Windows")
         if sock is not None:
             if sock.type == socket.SOCK_STREAM:
                 raise ValueError(f"A datagram socket was expected, got {sock!r}")

@@ -4,6 +4,7 @@ binary, seekable + streaming) over the loop's _file_* completions."""
 import asyncio
 import io
 import os
+import sys
 import tempfile
 
 import pytest
@@ -132,6 +133,7 @@ def test_missing_raises_filenotfound(tmpfile):
     _run(run)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="opening a pipe fd differs on Windows")
 def test_seek_not_allowed_on_pipe():
     async def run():
         r, w = os.pipe()

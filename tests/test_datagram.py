@@ -2,8 +2,16 @@
 our add_reader/add_writer."""
 
 import asyncio
+import sys
+
+import pytest
 
 import blazio
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="UDP datagram transport needs readiness polling (unsupported on Windows)",
+)
 
 
 class Echo(asyncio.DatagramProtocol):
