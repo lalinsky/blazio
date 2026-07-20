@@ -932,21 +932,26 @@ fn loopSockRecv(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyO
 
 // -- poll (add_reader / add_writer) ------------------------------------------
 
-// A persistent readiness watcher. NetPoll fires once per readiness edge; its
-// callback (dispatched GIL-held) invokes the Python callback and re-arms, for
-// level-triggered add_reader/add_writer semantics. Kept in rt.pollers keyed by
-// (fd, direction) so remove_reader/writer can cancel it.
+// A persistent readiness watcher for add_reader/add_writer. It uses PipePoll
+// (the one-shot poll_queue path), not NetPoll: add_reader is a readiness API
+// where the app does its own read and does not drain to EAGAIN, so it cannot
+// ride the edge-triggered socket registration NetPoll uses on kqueue/epoll
+// (which only re-fires on a fresh edge and so drops the wakeup). PipePoll
+// re-evaluates the level each time it is armed. The callback (dispatched
+// GIL-held) invokes the Python callback and re-arms, for level-triggered
+// semantics. Kept in rt.pollers keyed by (fd, direction) so remove_reader/writer
+// can cancel it.
 const PollOp = struct {
-    poll: ev.NetPoll = undefined,
+    poll: ev.PipePoll = undefined,
     callback: *c.PyObject, // strong; the (already arg-bound) Python callable
     rt: *Runtime,
-    fd: osnet.fd_t,
-    event: ev.NetPoll.Event,
+    fd: zfs.fd_t,
+    event: ev.PipePoll.Event,
     key: u64,
     removed: bool = false,
 };
 
-fn pollKey(fd: osnet.fd_t, is_write: bool) u64 {
+fn pollKey(fd: zfs.fd_t, is_write: bool) u64 {
     return (intFromHandle(fd) << 1) | @intFromBool(is_write);
 }
 
@@ -956,7 +961,7 @@ fn pollOpFree(op: *PollOp) void {
 }
 
 fn pollArm(op: *PollOp) void {
-    op.poll = ev.NetPoll.init(op.fd, op.event);
+    op.poll = ev.PipePoll.init(op.fd, op.event);
     op.poll.c.callback = pollDone;
     op.poll.c.userdata = op;
     op.rt.loop.add(&op.poll.c);
@@ -986,7 +991,7 @@ fn pollDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 /// Python layer binds *args).
 fn loopAddPoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
-    const fd = fdArg(args, 0) orelse return null;
+    const fd = handleFromInt(zfs.fd_t, intArg(args, 0) orelse return null);
     const event_i = c.PyLong_AsLong(c.PyTuple_GetItem(args, 1) orelse return null);
     if (event_i == -1 and c.PyErr_Occurred() != null) return null;
     const callback = c.PyTuple_GetItem(args, 2) orelse return null;
@@ -1007,7 +1012,7 @@ fn loopAddPoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.Py
         .callback = callback,
         .rt = rt,
         .fd = fd,
-        .event = if (is_write) .send else .recv,
+        .event = if (is_write) .write else .read,
         .key = key,
     };
     pollArm(op);
@@ -1017,7 +1022,7 @@ fn loopAddPoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.Py
 /// _remove_poller(fd, event) -> bool.
 fn loopRemovePoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return c.PyBool_FromLong(0);
-    const fd = fdArg(args, 0) orelse return null;
+    const fd = handleFromInt(zfs.fd_t, intArg(args, 0) orelse return null);
     const event_i = c.PyLong_AsLong(c.PyTuple_GetItem(args, 1) orelse return null);
     if (event_i == -1 and c.PyErr_Occurred() != null) return null;
     const kv = rt.pollers.fetchRemove(pollKey(fd, event_i != 0)) orelse
