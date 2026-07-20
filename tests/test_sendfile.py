@@ -3,16 +3,11 @@
 import asyncio
 import os
 import socket
-import sys
 import tempfile
 
 import pytest
 
 import blazio
-
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="sock_sendfile is stubbed out on Windows"
-)
 
 
 async def _echo_collect(loop, sock, out):

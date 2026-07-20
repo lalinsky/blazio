@@ -472,12 +472,6 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
         return self._remove_writer(_fileno(fd))
 
     async def sock_sendfile(self, sock, file, offset=0, count=None, *, fallback=True):
-        if sys.platform == "win32":
-            # Stubbed on Windows: the native sendfile path needs a real file
-            # HANDLE (not the CRT fd Python hands us). Signal unavailable so
-            # loop.sendfile() falls back to a manual read/write.
-            raise asyncio.SendfileNotAvailableError(
-                "sock_sendfile is not implemented on Windows")
         self._check_sendfile_params(sock, file, offset, count)
         # zio's NetSendFile reads from the fd at `offset` (it doesn't move the
         # file position); count is None -> to EOF, encoded as -1 natively.
