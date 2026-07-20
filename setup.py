@@ -24,19 +24,10 @@ class ZigBuildExt(build_ext):
         include = sysconfig.get_path("include")  # headers of the building interpreter
         cmd = [zig, "build", f"-Doptimize={optimize}", f"-Dpython-include={include}"]
         if sys.platform == "win32":
-            import platform
-
-            # Target the MSVC ABI: CPython on Windows is MSVC-built (we link its
-            # python3xx.lib), and the MSVC headers avoid the MinGW secure-string
-            # inline wrappers that Zig's translate-c cannot handle.
-            arch = {"AMD64": "x86_64", "ARM64": "aarch64"}.get(platform.machine(), "x86_64")
+            # Windows links the Python import library; point Zig at it.
             lib_dir = os.path.join(sys.base_prefix, "libs")
             lib_name = f"python{sys.version_info.major}{sys.version_info.minor}"
-            cmd += [
-                f"-Dtarget={arch}-windows-msvc",
-                f"-Dpython-lib-dir={lib_dir}",
-                f"-Dpython-lib={lib_name}",
-            ]
+            cmd += [f"-Dpython-lib-dir={lib_dir}", f"-Dpython-lib={lib_name}"]
             artifact = "_blazio.pyd"
         else:
             artifact = "_blazio.so"
