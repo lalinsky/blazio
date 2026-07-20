@@ -1,6 +1,6 @@
-"""Minimal HTTP server via the Transport/Protocol layer (no aiohttp), to
-isolate transport cost from framework cost. Same shape as http_server.py but
-driven by a Protocol.data_received instead of a sock_recv coroutine."""
+"""Minimal HTTP server on the Transport/Protocol layer (no framework), to
+isolate transport cost from framework cost. A trivial Protocol writes a fixed
+response from data_received."""
 import asyncio, sys
 
 class HttpProto(asyncio.Protocol):

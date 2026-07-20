@@ -117,7 +117,7 @@ Both benchmarks use the Transport/Protocol layer, since that's what real servers
 (uvicorn, aiohttp, asyncio streams) run on. The low-level `loop.sock_*` API is a
 separate path the loops optimize very differently, so it isn't benchmarked here.
 
-**1. HTTP via transports, no framework** (`bench/proto_http_server.py`, a minimal
+**1. HTTP via transports, no framework** (`bench/mini_http_server.py`, a minimal
 `Protocol` that writes a fixed 1 KB response, driven by `wrk`, 100 connections):
 
 | loop    |    req/s | p50    | p90    |

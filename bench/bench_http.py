@@ -3,10 +3,11 @@ report requests/sec plus p50/p90/p99 latency, swept over connection counts.
 
     PYTHONPATH=python .venv/bin/python bench/bench_http.py
 
-Requires `wrk` on PATH. The server (bench/http_server.py) runs in its own
-subprocess on the loop under test; wrk is an external, compiled load generator
-holding `-c` keep-alive connections, so this is a realistic measurement with
-honest latency distributions.
+Pass a server to benchmark: mini_http_server.py (transport/protocol, no
+framework; the default) or uvicorn_server.py (ASGI). The server runs in its own
+subprocess on the loop under test; wrk (external, compiled) holds `-c` keep-alive
+connections, so this is a realistic measurement with honest latency
+distributions. Requires `wrk` on PATH.
 
 Each run is preceded by a settle delay (SETTLE) so residue from the previous run
 (TIME_WAIT sockets, CPU frequency ramp, teardown) doesn't bleed into the next.
@@ -19,9 +20,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# Which server to benchmark: the raw-socket http_server.py by default, or pass
-# aiohttp_server.py to exercise the full Transport/Protocol stack under aiohttp.
-SERVER = sys.argv[1] if len(sys.argv) > 1 else "http_server.py"
+# Which server to benchmark: mini_http_server.py (no framework) by default, or
+# pass uvicorn_server.py for the ASGI case.
+SERVER = sys.argv[1] if len(sys.argv) > 1 else "mini_http_server.py"
 CONNS = [10, 100, 500]
 # Long enough that connection-establishment ramp (the server accepts one conn
 # per loop iteration, so a burst of N connections takes a moment) is a
