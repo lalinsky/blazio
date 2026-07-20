@@ -25,12 +25,11 @@ const iovec_const = zio.os.iovec_const;
 const c = @cImport({
     @cDefine("PY_SSIZE_T_CLEAN", "1");
     if (builtin.os.tag == .windows) {
-        // Zig's translate-c can't handle MinGW's secure-string inline wrappers
-        // (wcscat_s/wcscpy_s -> "unused local constant"). Pre-define the secure
-        // headers' include guards so their bodies are skipped; CPython never
-        // uses these functions.
-        @cDefine("_WCHAR_S_DEFINED", "");
-        @cDefine("_STRING_S_DEFINED", "");
+        // Optimized Zig builds define _FORTIFY_SOURCE, which activates MinGW's
+        // fortify inline wrappers (__mingw_call_wcscat/wcscpy); Zig's translate-c
+        // then rejects them with "unused local constant". Turn fortify off for
+        // the header translation (CPython doesn't depend on it).
+        @cDefine("_FORTIFY_SOURCE", "0");
     }
     @cInclude("Python.h");
 });
