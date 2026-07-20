@@ -103,6 +103,10 @@ const Runtime = struct {
     /// Doubly-linked list of live native transports, so close() can drain any
     /// still holding in-flight ops (linked per connection, not per op).
     live_transports: ?*TransportState = null,
+    /// Set while the loop is tearing down (closeRuntime): a transport then closes
+    /// its fd with a plain close instead of NetClose, since the whole socket
+    /// registration table dies with the loop and no reused fd can collide.
+    closing: bool = false,
 };
 
 const LoopObject = extern struct {
@@ -403,6 +407,7 @@ fn loopInit(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds: ?*c.PyObject) call
 
 fn closeRuntime(self: *LoopObject) void {
     const rt = self.rt orelse return;
+    rt.closing = true; // transports now plain-close fds (see transportBeginFinish)
     // Drain live transports: abort each (cancelling its in-flight recv/send)
     // and tick until the cancellations are reaped, so connection_lost runs
     // (releasing pins, closing fds, dropping Python refs) instead of leaking.
@@ -410,8 +415,13 @@ fn closeRuntime(self: *LoopObject) void {
         var node = rt.live_transports;
         while (node) |st| {
             node = st.live_next;
-            if (!st.conn_lost_called) transportForceAbort(st);
+            // fd_closing transports are already waiting on their NetClose; the
+            // drain loop below finalizes them when it completes. The rest get
+            // their in-flight recv/send cancelled.
+            if (!st.conn_lost_called and !st.fd_closing) transportForceAbort(st);
         }
+        // Tick until every transport has finalized (cancellations reaped and any
+        // in-flight NetClose completed), so nothing leaks.
         var guard: usize = 0;
         while (rt.live_transports != null and guard < 4096) : (guard += 1) {
             _ = rt.loop.tick(false) catch break;
@@ -932,21 +942,26 @@ fn loopSockRecv(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyO
 
 // -- poll (add_reader / add_writer) ------------------------------------------
 
-// A persistent readiness watcher. NetPoll fires once per readiness edge; its
-// callback (dispatched GIL-held) invokes the Python callback and re-arms, for
-// level-triggered add_reader/add_writer semantics. Kept in rt.pollers keyed by
-// (fd, direction) so remove_reader/writer can cancel it.
+// A persistent readiness watcher for add_reader/add_writer. It uses PipePoll
+// (the one-shot poll_queue path), not NetPoll: add_reader is a readiness API
+// where the app does its own read and does not drain to EAGAIN, so it cannot
+// ride the edge-triggered socket registration NetPoll uses on kqueue/epoll
+// (which only re-fires on a fresh edge and so drops the wakeup). PipePoll
+// re-evaluates the level each time it is armed. The callback (dispatched
+// GIL-held) invokes the Python callback and re-arms, for level-triggered
+// semantics. Kept in rt.pollers keyed by (fd, direction) so remove_reader/writer
+// can cancel it.
 const PollOp = struct {
-    poll: ev.NetPoll = undefined,
+    poll: ev.PipePoll = undefined,
     callback: *c.PyObject, // strong; the (already arg-bound) Python callable
     rt: *Runtime,
-    fd: osnet.fd_t,
-    event: ev.NetPoll.Event,
+    fd: zfs.fd_t,
+    event: ev.PipePoll.Event,
     key: u64,
     removed: bool = false,
 };
 
-fn pollKey(fd: osnet.fd_t, is_write: bool) u64 {
+fn pollKey(fd: zfs.fd_t, is_write: bool) u64 {
     return (intFromHandle(fd) << 1) | @intFromBool(is_write);
 }
 
@@ -956,7 +971,7 @@ fn pollOpFree(op: *PollOp) void {
 }
 
 fn pollArm(op: *PollOp) void {
-    op.poll = ev.NetPoll.init(op.fd, op.event);
+    op.poll = ev.PipePoll.init(op.fd, op.event);
     op.poll.c.callback = pollDone;
     op.poll.c.userdata = op;
     op.rt.loop.add(&op.poll.c);
@@ -986,7 +1001,7 @@ fn pollDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 /// Python layer binds *args).
 fn loopAddPoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
-    const fd = fdArg(args, 0) orelse return null;
+    const fd = handleFromInt(zfs.fd_t, intArg(args, 0) orelse return null);
     const event_i = c.PyLong_AsLong(c.PyTuple_GetItem(args, 1) orelse return null);
     if (event_i == -1 and c.PyErr_Occurred() != null) return null;
     const callback = c.PyTuple_GetItem(args, 2) orelse return null;
@@ -1007,7 +1022,7 @@ fn loopAddPoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.Py
         .callback = callback,
         .rt = rt,
         .fd = fd,
-        .event = if (is_write) .send else .recv,
+        .event = if (is_write) .write else .read,
         .key = key,
     };
     pollArm(op);
@@ -1017,7 +1032,7 @@ fn loopAddPoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.Py
 /// _remove_poller(fd, event) -> bool.
 fn loopRemovePoller(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return c.PyBool_FromLong(0);
-    const fd = fdArg(args, 0) orelse return null;
+    const fd = handleFromInt(zfs.fd_t, intArg(args, 0) orelse return null);
     const event_i = c.PyLong_AsLong(c.PyTuple_GetItem(args, 1) orelse return null);
     if (event_i == -1 and c.PyErr_Occurred() != null) return null;
     const kv = rt.pollers.fetchRemove(pollKey(fd, event_i != 0)) orelse
@@ -1800,7 +1815,8 @@ var str_connection_lost: ?*c.PyObject = null;
 var str_pause_writing: ?*c.PyObject = null;
 var str_resume_writing: ?*c.PyObject = null;
 var str_close: ?*c.PyObject = null;
-var str_detach: ?*c.PyObject = null;
+var str_detach: ?*c.PyObject = null; // asyncio Server._detach
+var str_sock_detach: ?*c.PyObject = null; // socket.detach
 var str_fileno: ?*c.PyObject = null;
 var str_get_buffer: ?*c.PyObject = null;
 var str_buffer_updated: ?*c.PyObject = null;
@@ -1851,6 +1867,7 @@ const TransportState = struct {
     eof_written: bool = false,
     protocol_paused: bool = false, // write flow control
     conn_lost_called: bool = false,
+    fd_closing: bool = false, // NetClose in flight; finalize deferred to its completion
 };
 
 const TransportObject = extern struct {
@@ -2174,24 +2191,73 @@ fn transportFinishIfIdle(st: *TransportState) void {
     // it (!sending covers the in-flight NetSend, out_iov the accumulator) before
     // connection_lost releases the pins.
     if (st.closing and !st.reading and !st.sending and st.out_iov.items.len == 0) {
-        transportDoConnectionLost(st, null);
+        transportBeginFinish(st);
     }
 }
 
-fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
+// A socket zio has done I/O on must be closed through NetClose so zio drops its
+// persistent registration; a plain close leaves a stale sock_table entry that a
+// reused fd number would collide with on kqueue/epoll (park finds the stale
+// owner and skips re-registering, so the new socket never wakes). NetClose is
+// async, and we finalize (connection_lost + cleanup) only when it lands, so a
+// resolved wait_closed() means the fd is really gone.
+const NetCloseOp = struct {
+    close: ev.NetClose,
+    st: *TransportState,
+};
+
+fn netCloseDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *NetCloseOp = @ptrCast(@alignCast(comp.userdata.?));
+    const st = op.st;
+    gpa.destroy(op);
+    st.fd_closing = false;
+    transportFinalize(st);
+    c.Py_DecRef(st.selfobj); // release the keep-alive taken when the close was armed
+}
+
+// Begin closing once no recv/send is in flight. Normally: detach the Python
+// socket and close the fd via NetClose, deferring connection_lost to its
+// completion. During loop teardown the registration dies with the loop, so a
+// plain close + immediate finalize is enough.
+fn transportBeginFinish(st: *TransportState) void {
+    if (st.conn_lost_called or st.fd_closing) return;
+    if (st.sockobj) |s| {
+        if (!st.rt.closing) {
+            if (c.PyObject_CallMethodNoArgs(s, str_sock_detach)) |d| {
+                c.Py_DecRef(d); // detach hands us the fd; NetClose closes it
+                const op = gpa.create(NetCloseOp) catch {
+                    osnet.close(st.fd); // OOM: skip the async round-trip
+                    transportFinalize(st);
+                    return;
+                };
+                op.st = st;
+                op.close = ev.NetClose.init(st.fd);
+                op.close.c.callback = netCloseDone;
+                op.close.c.userdata = op;
+                st.fd_closing = true;
+                c.Py_IncRef(st.selfobj); // keep the transport alive until the close lands
+                st.loop.add(&op.close.c);
+                return;
+            }
+            c.PyErr_Clear(); // detach failed (unlikely): fall through to a plain close
+        }
+        const r = c.PyObject_CallMethodNoArgs(s, str_close);
+        if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
+    }
+    transportFinalize(st);
+}
+
+fn transportFinalize(st: *TransportState) void {
     if (st.conn_lost_called) return;
     st.conn_lost_called = true;
     transportUnlink(st);
     if (st.protocol) |p| {
-        const reason = st.close_exc orelse (exc orelse borrowNone());
+        const reason = st.close_exc orelse borrowNone();
         const r = c.PyObject_CallMethodOneArg(p, str_connection_lost, reason);
         if (r == null) c.PyErr_WriteUnraisable(p) else c.Py_DecRef(r);
     }
     clearRef(&st.close_exc);
-    if (st.sockobj) |s| {
-        const r = c.PyObject_CallMethodNoArgs(s, str_close);
-        if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
-    }
     if (st.server) |srv| {
         const r = c.PyObject_CallMethodNoArgs(srv, str_detach);
         if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
@@ -2317,7 +2383,7 @@ fn transportAbort(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
 
 /// _force_close(exc): SSLProtocol tears the raw connection down through this and
 /// relies on connection_lost(exc) to carry the reason (e.g. a cert error), so we
-/// stash exc for transportDoConnectionLost.
+/// stash exc in close_exc for transportFinalize.
 fn transportForceClose(self_obj: ?*c.PyObject, exc: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     if (tsOf(self_obj)) |st| {
         if (exc) |e| {
@@ -2902,12 +2968,12 @@ fn initGlobals() bool {
     const names = [_][*c]const u8{
         "connection_made", "data_received",  "eof_received", "connection_lost",
         "pause_writing",   "resume_writing", "close",        "_detach",
-        "fileno",          "get_buffer",     "buffer_updated",
+        "fileno",          "get_buffer",     "buffer_updated", "detach",
     };
     const slots = [_]*?*c.PyObject{
         &str_connection_made, &str_data_received,  &str_eof_received, &str_connection_lost,
         &str_pause_writing,   &str_resume_writing, &str_close,      &str_detach,
-        &str_fileno,          &str_get_buffer,     &str_buffer_updated,
+        &str_fileno,          &str_get_buffer,     &str_buffer_updated, &str_sock_detach,
     };
     for (names, slots) |n, s| {
         s.* = c.PyUnicode_InternFromString(n);
