@@ -62,6 +62,19 @@ inline fn iovAdvance(iov: anytype, n: usize) void {
     }
 }
 
+// On IOCP (Windows) an overlapped op posts completions only if the socket is
+// associated with the loop's completion port. zio associates sockets it creates
+// (net_open) or accepts, but not the external Python sockets blazio runs sock_*
+// on, so associate them here. Idempotent: an already-associated socket errors,
+// which we ignore. No-op on the poll/uring backends. Transports route their
+// setup through sock_connect/sock_accept, so the hot-path NetRecv/NetSend
+// inherit the association at no per-op cost.
+inline fn iocpAssociate(rt: *Runtime, fd: osnet.fd_t) void {
+    if (comptime zio.ev.backend == .iocp) {
+        rt.loop.backend.postProcessFileHandle(@ptrCast(fd)) catch {};
+    }
+}
+
 // Module-level globals, initialized in PyInit__blazio.
 var handle_type: ?*c.PyObject = null; // our native Handle type
 var str_create_future: ?*c.PyObject = null; // interned "create_future"
@@ -905,6 +918,7 @@ fn recvDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 fn loopSockRecv(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
     const fd = fdArg(args, 0) orelse return null;
+    iocpAssociate(rt, fd);
     const nbytes = c.PyLong_AsSsize_t(c.PyTuple_GetItem(args, 1) orelse return null);
     if (nbytes == -1 and c.PyErr_Occurred() != null) return null;
 
@@ -1075,6 +1089,7 @@ fn sendfileDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 fn loopSockSendfile(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
     const sock_fd = fdArg(args, 0) orelse return null;
+    iocpAssociate(rt, sock_fd);
     const file_fd = intArg(args, 1) orelse return null;
     const offset = c.PyLong_AsUnsignedLongLong(c.PyTuple_GetItem(args, 2) orelse return null);
     if (c.PyErr_Occurred() != null) return null;
@@ -1203,6 +1218,7 @@ fn sendDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 fn loopSockSendall(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
     const fd = fdArg(args, 0) orelse return null;
+    iocpAssociate(rt, fd);
     const data = c.PyTuple_GetItem(args, 1) orelse return null;
 
     const op = gpa.create(SendOp) catch return c.PyErr_NoMemory();
@@ -1265,6 +1281,7 @@ fn connectDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 fn loopSockConnect(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
     const fd = fdArg(args, 0) orelse return null;
+    iocpAssociate(rt, fd);
     const host_c = c.PyUnicode_AsUTF8(c.PyTuple_GetItem(args, 1) orelse return null) orelse return null;
     const port_l = c.PyLong_AsLong(c.PyTuple_GetItem(args, 2) orelse return null);
     if (port_l == -1 and c.PyErr_Occurred() != null) return null;
@@ -1325,6 +1342,7 @@ fn acceptDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 fn loopSockAccept(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
     const fd = fdArg(args, 0) orelse return null;
+    iocpAssociate(rt, fd);
 
     const fut = newSockFuture(self_obj) orelse return null;
     const op = gpa.create(AcceptOp) catch {

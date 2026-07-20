@@ -39,7 +39,20 @@ jobs:
             sed -n '150,210p' "$f"
           done
       - name: Run tests
-        run: python -m pytest tests/ -q --timeout=60
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # pytest-timeout os._exit()s the whole process on the first hang, so
+            # run each file separately to map which pass/hang instead of the
+            # first hang blinding everything after it.
+            rc=0
+            for f in tests/test_*.py; do
+              echo "===== $f ====="
+              python -m pytest "$f" -q --timeout=60 -p no:cacheprovider || rc=1
+            done
+            exit $rc
+          else
+            python -m pytest tests/ -q --timeout=60
+          fi
 
   wheel:
     name: wheel

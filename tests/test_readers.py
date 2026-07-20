@@ -5,8 +5,15 @@ watchers (level-triggered: the callback runs on readiness and the poll re-arms).
 import asyncio
 import os
 import socket
+import sys
+
+import pytest
 
 import blazio
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="add_reader/add_writer are not supported on Windows"
+)
 
 
 def _run(factory):
