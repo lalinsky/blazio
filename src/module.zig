@@ -103,6 +103,13 @@ const Runtime = struct {
     /// Doubly-linked list of live native transports, so close() can drain any
     /// still holding in-flight ops (linked per connection, not per op).
     live_transports: ?*TransportState = null,
+    /// Set while the loop is tearing down (closeRuntime): connection_lost then
+    /// closes fds with a plain close instead of NetClose, since the whole socket
+    /// registration table dies with the loop and no reused fd can collide.
+    closing: bool = false,
+    /// In-flight NetClose ops (fire-and-forget socket closes); closeRuntime
+    /// drains these before freeing the loop so no fd or op struct leaks.
+    pending_close: usize = 0,
 };
 
 const LoopObject = extern struct {
@@ -403,6 +410,7 @@ fn loopInit(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds: ?*c.PyObject) call
 
 fn closeRuntime(self: *LoopObject) void {
     const rt = self.rt orelse return;
+    rt.closing = true; // connection_lost plain-closes fds now (see transportDoConnectionLost)
     // Drain live transports: abort each (cancelling its in-flight recv/send)
     // and tick until the cancellations are reaped, so connection_lost runs
     // (releasing pins, closing fds, dropping Python refs) instead of leaking.
@@ -417,6 +425,13 @@ fn closeRuntime(self: *LoopObject) void {
             _ = rt.loop.tick(false) catch break;
             while (rt.loop.nextDispatched()) |comp| comp.call(&rt.loop);
         }
+    }
+    // Drain fire-and-forget NetClose ops from transports that closed cleanly
+    // during the run, so their fds and op structs don't leak.
+    var close_guard: usize = 0;
+    while (rt.pending_close > 0 and close_guard < 4096) : (close_guard += 1) {
+        _ = rt.loop.tick(false) catch break;
+        while (rt.loop.nextDispatched()) |comp| comp.call(&rt.loop);
     }
     // Balance the ref each queued flush holds and drop the back-pointers before
     // the Runtime is freed.
@@ -1805,7 +1820,8 @@ var str_connection_lost: ?*c.PyObject = null;
 var str_pause_writing: ?*c.PyObject = null;
 var str_resume_writing: ?*c.PyObject = null;
 var str_close: ?*c.PyObject = null;
-var str_detach: ?*c.PyObject = null;
+var str_detach: ?*c.PyObject = null; // asyncio Server._detach
+var str_sock_detach: ?*c.PyObject = null; // socket.detach
 var str_fileno: ?*c.PyObject = null;
 var str_get_buffer: ?*c.PyObject = null;
 var str_buffer_updated: ?*c.PyObject = null;
@@ -2183,6 +2199,37 @@ fn transportFinishIfIdle(st: *TransportState) void {
     }
 }
 
+// Close a transport's socket through zio's NetClose so the persistent socket
+// registration is torn down. A plain close leaves a stale sock_table entry that
+// a reused fd number would later collide with on kqueue/epoll (park sees the
+// stale owner and skips re-registering, so the new socket never wakes). The
+// Python socket is detached first so it doesn't also close the fd. Fire-and-
+// forget: the op frees itself and decrements pending_close when it completes.
+const NetCloseOp = struct {
+    close: ev.NetClose,
+    rt: *Runtime,
+};
+
+fn netCloseDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
+    _ = loop_ptr;
+    const op: *NetCloseOp = @ptrCast(@alignCast(comp.userdata.?));
+    op.rt.pending_close -= 1;
+    gpa.destroy(op);
+}
+
+fn transportSubmitNetClose(st: *TransportState) void {
+    const op = gpa.create(NetCloseOp) catch {
+        osnet.close(st.fd); // OOM: at least close the fd (leaks the registration)
+        return;
+    };
+    op.rt = st.rt;
+    op.close = ev.NetClose.init(st.fd);
+    op.close.c.callback = netCloseDone;
+    op.close.c.userdata = op;
+    st.rt.pending_close += 1;
+    st.loop.add(&op.close.c);
+}
+
 fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
     if (st.conn_lost_called) return;
     st.conn_lost_called = true;
@@ -2194,8 +2241,22 @@ fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
     }
     clearRef(&st.close_exc);
     if (st.sockobj) |s| {
-        const r = c.PyObject_CallMethodNoArgs(s, str_close);
-        if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
+        if (st.rt.closing) {
+            // Tearing down: the sock_table dies with the loop, so a plain close
+            // is enough (nothing can reuse this fd on this loop again).
+            const r = c.PyObject_CallMethodNoArgs(s, str_close);
+            if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
+        } else if (c.PyObject_CallMethodNoArgs(s, str_sock_detach)) |d| {
+            // Detach hands us the fd (Python won't close it); close it via
+            // NetClose so zio also drops the persistent registration.
+            c.Py_DecRef(d);
+            transportSubmitNetClose(st);
+        } else {
+            // detach() failed (unlikely): fall back to a plain close.
+            c.PyErr_Clear();
+            const r = c.PyObject_CallMethodNoArgs(s, str_close);
+            if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
+        }
     }
     if (st.server) |srv| {
         const r = c.PyObject_CallMethodNoArgs(srv, str_detach);
@@ -2907,12 +2968,12 @@ fn initGlobals() bool {
     const names = [_][*c]const u8{
         "connection_made", "data_received",  "eof_received", "connection_lost",
         "pause_writing",   "resume_writing", "close",        "_detach",
-        "fileno",          "get_buffer",     "buffer_updated",
+        "fileno",          "get_buffer",     "buffer_updated", "detach",
     };
     const slots = [_]*?*c.PyObject{
         &str_connection_made, &str_data_received,  &str_eof_received, &str_connection_lost,
         &str_pause_writing,   &str_resume_writing, &str_close,      &str_detach,
-        &str_fileno,          &str_get_buffer,     &str_buffer_updated,
+        &str_fileno,          &str_get_buffer,     &str_buffer_updated, &str_sock_detach,
     };
     for (names, slots) |n, s| {
         s.* = c.PyUnicode_InternFromString(n);
