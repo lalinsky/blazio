@@ -103,13 +103,10 @@ const Runtime = struct {
     /// Doubly-linked list of live native transports, so close() can drain any
     /// still holding in-flight ops (linked per connection, not per op).
     live_transports: ?*TransportState = null,
-    /// Set while the loop is tearing down (closeRuntime): connection_lost then
-    /// closes fds with a plain close instead of NetClose, since the whole socket
+    /// Set while the loop is tearing down (closeRuntime): a transport then closes
+    /// its fd with a plain close instead of NetClose, since the whole socket
     /// registration table dies with the loop and no reused fd can collide.
     closing: bool = false,
-    /// In-flight NetClose ops (fire-and-forget socket closes); closeRuntime
-    /// drains these before freeing the loop so no fd or op struct leaks.
-    pending_close: usize = 0,
 };
 
 const LoopObject = extern struct {
@@ -410,7 +407,7 @@ fn loopInit(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds: ?*c.PyObject) call
 
 fn closeRuntime(self: *LoopObject) void {
     const rt = self.rt orelse return;
-    rt.closing = true; // connection_lost plain-closes fds now (see transportDoConnectionLost)
+    rt.closing = true; // transports now plain-close fds (see transportBeginFinish)
     // Drain live transports: abort each (cancelling its in-flight recv/send)
     // and tick until the cancellations are reaped, so connection_lost runs
     // (releasing pins, closing fds, dropping Python refs) instead of leaking.
@@ -418,20 +415,18 @@ fn closeRuntime(self: *LoopObject) void {
         var node = rt.live_transports;
         while (node) |st| {
             node = st.live_next;
-            if (!st.conn_lost_called) transportForceAbort(st);
+            // fd_closing transports are already waiting on their NetClose; the
+            // drain loop below finalizes them when it completes. The rest get
+            // their in-flight recv/send cancelled.
+            if (!st.conn_lost_called and !st.fd_closing) transportForceAbort(st);
         }
+        // Tick until every transport has finalized (cancellations reaped and any
+        // in-flight NetClose completed), so nothing leaks.
         var guard: usize = 0;
         while (rt.live_transports != null and guard < 4096) : (guard += 1) {
             _ = rt.loop.tick(false) catch break;
             while (rt.loop.nextDispatched()) |comp| comp.call(&rt.loop);
         }
-    }
-    // Drain fire-and-forget NetClose ops from transports that closed cleanly
-    // during the run, so their fds and op structs don't leak.
-    var close_guard: usize = 0;
-    while (rt.pending_close > 0 and close_guard < 4096) : (close_guard += 1) {
-        _ = rt.loop.tick(false) catch break;
-        while (rt.loop.nextDispatched()) |comp| comp.call(&rt.loop);
     }
     // Balance the ref each queued flush holds and drop the back-pointers before
     // the Runtime is freed.
@@ -1872,6 +1867,7 @@ const TransportState = struct {
     eof_written: bool = false,
     protocol_paused: bool = false, // write flow control
     conn_lost_called: bool = false,
+    fd_closing: bool = false, // NetClose in flight; finalize deferred to its completion
 };
 
 const TransportObject = extern struct {
@@ -2195,69 +2191,73 @@ fn transportFinishIfIdle(st: *TransportState) void {
     // it (!sending covers the in-flight NetSend, out_iov the accumulator) before
     // connection_lost releases the pins.
     if (st.closing and !st.reading and !st.sending and st.out_iov.items.len == 0) {
-        transportDoConnectionLost(st, null);
+        transportBeginFinish(st);
     }
 }
 
-// Close a transport's socket through zio's NetClose so the persistent socket
-// registration is torn down. A plain close leaves a stale sock_table entry that
-// a reused fd number would later collide with on kqueue/epoll (park sees the
-// stale owner and skips re-registering, so the new socket never wakes). The
-// Python socket is detached first so it doesn't also close the fd. Fire-and-
-// forget: the op frees itself and decrements pending_close when it completes.
+// A socket zio has done I/O on must be closed through NetClose so zio drops its
+// persistent registration; a plain close leaves a stale sock_table entry that a
+// reused fd number would collide with on kqueue/epoll (park finds the stale
+// owner and skips re-registering, so the new socket never wakes). NetClose is
+// async, and we finalize (connection_lost + cleanup) only when it lands, so a
+// resolved wait_closed() means the fd is really gone.
 const NetCloseOp = struct {
     close: ev.NetClose,
-    rt: *Runtime,
+    st: *TransportState,
 };
 
 fn netCloseDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     _ = loop_ptr;
     const op: *NetCloseOp = @ptrCast(@alignCast(comp.userdata.?));
-    op.rt.pending_close -= 1;
+    const st = op.st;
     gpa.destroy(op);
+    st.fd_closing = false;
+    transportFinalize(st);
+    c.Py_DecRef(st.selfobj); // release the keep-alive taken when the close was armed
 }
 
-fn transportSubmitNetClose(st: *TransportState) void {
-    const op = gpa.create(NetCloseOp) catch {
-        osnet.close(st.fd); // OOM: at least close the fd (leaks the registration)
-        return;
-    };
-    op.rt = st.rt;
-    op.close = ev.NetClose.init(st.fd);
-    op.close.c.callback = netCloseDone;
-    op.close.c.userdata = op;
-    st.rt.pending_close += 1;
-    st.loop.add(&op.close.c);
+// Begin closing once no recv/send is in flight. Normally: detach the Python
+// socket and close the fd via NetClose, deferring connection_lost to its
+// completion. During loop teardown the registration dies with the loop, so a
+// plain close + immediate finalize is enough.
+fn transportBeginFinish(st: *TransportState) void {
+    if (st.conn_lost_called or st.fd_closing) return;
+    if (st.sockobj) |s| {
+        if (!st.rt.closing) {
+            if (c.PyObject_CallMethodNoArgs(s, str_sock_detach)) |d| {
+                c.Py_DecRef(d); // detach hands us the fd; NetClose closes it
+                const op = gpa.create(NetCloseOp) catch {
+                    osnet.close(st.fd); // OOM: skip the async round-trip
+                    transportFinalize(st);
+                    return;
+                };
+                op.st = st;
+                op.close = ev.NetClose.init(st.fd);
+                op.close.c.callback = netCloseDone;
+                op.close.c.userdata = op;
+                st.fd_closing = true;
+                c.Py_IncRef(st.selfobj); // keep the transport alive until the close lands
+                st.loop.add(&op.close.c);
+                return;
+            }
+            c.PyErr_Clear(); // detach failed (unlikely): fall through to a plain close
+        }
+        const r = c.PyObject_CallMethodNoArgs(s, str_close);
+        if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
+    }
+    transportFinalize(st);
 }
 
-fn transportDoConnectionLost(st: *TransportState, exc: ?*c.PyObject) void {
+fn transportFinalize(st: *TransportState) void {
     if (st.conn_lost_called) return;
     st.conn_lost_called = true;
     transportUnlink(st);
     if (st.protocol) |p| {
-        const reason = st.close_exc orelse (exc orelse borrowNone());
+        const reason = st.close_exc orelse borrowNone();
         const r = c.PyObject_CallMethodOneArg(p, str_connection_lost, reason);
         if (r == null) c.PyErr_WriteUnraisable(p) else c.Py_DecRef(r);
     }
     clearRef(&st.close_exc);
-    if (st.sockobj) |s| {
-        if (st.rt.closing) {
-            // Tearing down: the sock_table dies with the loop, so a plain close
-            // is enough (nothing can reuse this fd on this loop again).
-            const r = c.PyObject_CallMethodNoArgs(s, str_close);
-            if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
-        } else if (c.PyObject_CallMethodNoArgs(s, str_sock_detach)) |d| {
-            // Detach hands us the fd (Python won't close it); close it via
-            // NetClose so zio also drops the persistent registration.
-            c.Py_DecRef(d);
-            transportSubmitNetClose(st);
-        } else {
-            // detach() failed (unlikely): fall back to a plain close.
-            c.PyErr_Clear();
-            const r = c.PyObject_CallMethodNoArgs(s, str_close);
-            if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
-        }
-    }
     if (st.server) |srv| {
         const r = c.PyObject_CallMethodNoArgs(srv, str_detach);
         if (r) |x| c.Py_DecRef(x) else c.PyErr_Clear();
@@ -2383,7 +2383,7 @@ fn transportAbort(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*
 
 /// _force_close(exc): SSLProtocol tears the raw connection down through this and
 /// relies on connection_lost(exc) to carry the reason (e.g. a cert error), so we
-/// stash exc for transportDoConnectionLost.
+/// stash exc in close_exc for transportFinalize.
 fn transportForceClose(self_obj: ?*c.PyObject, exc: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     if (tsOf(self_obj)) |st| {
         if (exc) |e| {
