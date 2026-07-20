@@ -1,6 +1,6 @@
 """uvicorn (ASGI) server for the benchmark, run as a subprocess on a chosen loop.
 
-    PYTHONPATH=python python bench/uvicorn_server.py <asyncio|uvloop|blazio> [body_bytes]
+    PYTHONPATH=python python benchmarks/uvicorn_server.py <asyncio|uvloop|blazio> [body_bytes]
 
 uvicorn is a much leaner framework than aiohttp: the HTTP parse is C (httptools)
 and the per-request Python is minimal, so the workload is far more loop-bound

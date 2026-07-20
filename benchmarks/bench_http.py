@@ -1,7 +1,7 @@
 """Real HTTP benchmark: drive each loop's keep-alive server with `wrk` and
 report requests/sec plus p50/p90/p99 latency, swept over connection counts.
 
-    PYTHONPATH=python .venv/bin/python bench/bench_http.py
+    PYTHONPATH=python .venv/bin/python benchmarks/bench_http.py
 
 Pass a server to benchmark: mini_http_server.py (transport/protocol, no
 framework; the default) or uvicorn_server.py (ASGI). The server runs in its own

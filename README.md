@@ -110,14 +110,14 @@ The following are implemented and covered by tests:
 ## Benchmarks
 
 Measured on one Linux machine (io_uring backend, CPython 3.12, `ReleaseFast`);
-run `bench/` to reproduce. Each HTTP figure is a 20 s `wrk` run after a 30 s
+run `benchmarks/` to reproduce. Each HTTP figure is a 20 s `wrk` run after a 30 s
 settle, against stock asyncio and [uvloop].
 
 Both benchmarks use the Transport/Protocol layer, since that's what real servers
 (uvicorn, aiohttp, asyncio streams) run on. The low-level `loop.sock_*` API is a
 separate path the loops optimize very differently, so it isn't benchmarked here.
 
-**1. HTTP via transports, no framework** (`bench/mini_http_server.py`, a minimal
+**1. HTTP via transports, no framework** (`benchmarks/mini_http_server.py`, a minimal
 `Protocol` that writes a fixed 1 KB response, driven by `wrk`, 100 connections):
 
 | loop    |    req/s | p50    | p90    |
@@ -130,7 +130,7 @@ blazio is 1.14x uvloop here, no framework in the path. At 500 connections it's
 ~120k vs uvloop's ~111k. blazio leads on throughput and median; at p90 the two
 are within a fraction of a millisecond.
 
-**2. uvicorn (ASGI)** (`bench/uvicorn_server.py`, `httptools` parser, `wrk`, 100
+**2. uvicorn (ASGI)** (`benchmarks/uvicorn_server.py`, `httptools` parser, `wrk`, 100
 connections):
 
 | loop    |   req/s | p50    | p90    |
