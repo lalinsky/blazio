@@ -8,6 +8,7 @@ __pycache__/
 zig-out/
 zig-cache/
 .zig-cache/
+zig-pkg/
 
 # Native extension (built by `zig build`)
 python/blazio/_blazio.so
