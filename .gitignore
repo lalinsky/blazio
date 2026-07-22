@@ -15,5 +15,7 @@ zig-cache/
 .zig-cache/
 zig-pkg/
 
-# Native extension (built by `zig build`)
-python/blazio/_blazio.so
+# Native extension: `zig build` writes _blazio.so/.pyd, a pip install writes the
+# version-tagged name alongside it.
+python/blazio/_blazio*.so
+python/blazio/_blazio*.pyd
