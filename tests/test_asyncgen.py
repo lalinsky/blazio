@@ -23,11 +23,7 @@ def test_shutdown_asyncgens_finalizes():
         assert await g.__anext__() == 1  # firstiter -> tracked, suspended
         held.append(g)                    # keep alive & unclosed
 
-    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-    try:
-        asyncio.run(main())  # runs shutdown_asyncgens on teardown
-    finally:
-        asyncio.set_event_loop_policy(None)
+    asyncio.run(main(), loop_factory=blazio.new_event_loop)  # runs shutdown_asyncgens on teardown
     assert cleaned == ["closed"]
 
 
@@ -47,9 +43,5 @@ def test_finalizer_hook_on_gc():
         gc.collect()          # drop -> finalizer hook schedules aclose()
         await asyncio.sleep(0.05)
 
-    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-    try:
-        asyncio.run(main())
-    finally:
-        asyncio.set_event_loop_policy(None)
+    asyncio.run(main(), loop_factory=blazio.new_event_loop)
     assert cleaned == ["closed"]

@@ -56,16 +56,12 @@ def test_call_soon_ordering():
     assert order == ["a", "b", "c"], order
 
 
-def test_policy_run():
+def test_asyncio_run():
     async def main():
         await asyncio.sleep(0)
         return "ok"
 
-    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-    try:
-        assert asyncio.run(main()) == "ok"
-    finally:
-        asyncio.set_event_loop_policy(None)
+    assert asyncio.run(main(), loop_factory=blazio.new_event_loop) == "ok"
 
 
 if __name__ == "__main__":

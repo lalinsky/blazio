@@ -54,11 +54,7 @@ async def main():
 
 
 def test_echo():
-    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-    try:
-        assert asyncio.run(main()) == "ok"
-    finally:
-        asyncio.set_event_loop_policy(None)
+    assert asyncio.run(main(), loop_factory=blazio.new_event_loop) == "ok"
 
 
 if __name__ == "__main__":
