@@ -9,6 +9,7 @@ headers, so the wheel is CPython-version specific.
 """
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,21 @@ class ZigBuildExt(build_ext):
             artifact = "_blazio.pyd"
         else:
             artifact = "_blazio.so"
+            if sys.platform == "darwin":
+                # Zig targets the host's macOS version by default, which would
+                # stamp the wheel with whatever macOS the build machine ran (and
+                # trips delocate). Honor MACOSX_DEPLOYMENT_TARGET, as clang does.
+                dep_target = os.environ.get("MACOSX_DEPLOYMENT_TARGET")
+                if dep_target:
+                    archflags = os.environ.get("ARCHFLAGS", "")
+                    if "arm64" in archflags:
+                        mach = "arm64"
+                    elif "x86_64" in archflags:
+                        mach = "x86_64"
+                    else:
+                        mach = platform.machine()
+                    zig_arch = "aarch64" if mach == "arm64" else "x86_64"
+                    cmd.append(f"-Dtarget={zig_arch}-macos.{dep_target}")
         subprocess.check_call(cmd, cwd=HERE)
         built = os.path.join(prefix, "lib", artifact)
         dest = self.get_ext_fullpath(ext.name)
