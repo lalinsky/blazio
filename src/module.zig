@@ -3003,10 +3003,12 @@ fn initGlobals() bool {
     if (future_cancel_super == null) return false;
     const base_tp: *c.PyTypeObject = @ptrCast(@alignCast(future_type));
     // Appending SockExtra past tp_basicsize is only sound while Future is
-    // fixed-size and stores its dict at a positive in-struct offset. A negative
-    // tp_dictoffset (Py_TPFLAGS_MANAGED_DICT) or tp_itemsize != 0 would put our
-    // field on top of managed state.
-    if (base_tp.tp_itemsize != 0 or base_tp.tp_dictoffset < 0) {
+    // fixed-size. tp_dictoffset == -1 marks Py_TPFLAGS_MANAGED_DICT (3.13+),
+    // whose state lives in the preheader ahead of the object, so appending
+    // after the struct stays clear of it. Any other negative offset puts the
+    // dict at a negative offset from the end of a variable-size object, which
+    // our field would land on, as would tp_itemsize != 0.
+    if (base_tp.tp_itemsize != 0 or base_tp.tp_dictoffset < -1) {
         _ = c.PyErr_SetString(c.PyExc_RuntimeError, "unexpected asyncio.Future layout for SockFuture");
         return false;
     }
