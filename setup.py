@@ -1,8 +1,11 @@
 """Build the native extension with Zig, then let setuptools package the wheel.
 
-`zig` must be on PATH (in CI it is installed by mlugg/setup-zig; locally use a
-system Zig or set $ZIG). The extension links no libpython; it is compiled for
-the building interpreter's headers, so the wheel is CPython-version specific.
+Zig comes from $ZIG or PATH when available (in CI it is installed by
+mlugg/setup-zig); otherwise we fall back to the `ziglang` wheel, which is what
+makes builds work where a toolchain can't be installed, i.e. inside the
+manylinux containers cibuildwheel uses and when a user pip-installs the sdist.
+The extension links no libpython; it is compiled for the building interpreter's
+headers, so the wheel is CPython-version specific.
 """
 
 import os
@@ -17,16 +20,25 @@ from setuptools.command.build_ext import build_ext
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def _zig_cmd():
+    """The Zig invocation: a system Zig if we have one, else the ziglang wheel."""
+    zig = os.environ.get("ZIG")
+    if zig:
+        return [zig]
+    if shutil.which("zig"):
+        return ["zig"]
+    return [sys.executable, "-m", "ziglang"]
+
+
 class ZigBuildExt(build_ext):
     def build_extension(self, ext):
-        zig = os.environ.get("ZIG", "zig")
         optimize = os.environ.get("BLAZIO_ZIG_OPTIMIZE", "ReleaseFast")
         include = sysconfig.get_path("include")  # headers of the building interpreter
         # Build into our own temp prefix, so a build for one interpreter never
         # leaves an artifact where a build (or run) for another would find it.
         prefix = os.path.abspath(os.path.join(self.build_temp, "zig"))
-        cmd = [zig, "build", f"-Doptimize={optimize}", f"-Dpython-include={include}",
-               "--prefix", prefix]
+        cmd = _zig_cmd() + ["build", f"-Doptimize={optimize}",
+                            f"-Dpython-include={include}", "--prefix", prefix]
         if sys.platform == "win32":
             # Windows links the Python import library; point Zig at it.
             lib_dir = os.path.join(sys.base_prefix, "libs")
