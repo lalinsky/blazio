@@ -202,13 +202,22 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
             signal.set_wakeup_fd(-1)
         except (ValueError, OSError):
             pass
-        if self._signal_reader is not None:
-            self._signal_reader.cancel()
-            self._signal_reader = None
-        if self._signal_ssock is not None:
-            self._signal_ssock.close()
-            self._signal_csock.close()
-            self._signal_ssock = self._signal_csock = None
+        reader, self._signal_reader = self._signal_reader, None
+        ssock, csock = self._signal_ssock, self._signal_csock
+        self._signal_ssock = self._signal_csock = None
+        if ssock is None:
+            return
+        csock.close()  # write end: only ever set_wakeup_fd's target, no loop op
+        if reader is not None and not reader.done() and self.is_running():
+            # The reader's sock_recv is still armed, and cancellation is only
+            # delivered once zio reaps that completion, so let the task close the
+            # read end on its way out rather than pulling the fd out from under it.
+            reader.add_done_callback(lambda _t: ssock.close())
+            reader.cancel()
+        else:
+            if reader is not None:
+                reader.cancel()
+            ssock.close()
 
     def close(self):
         for sig in list(self._signal_handlers):
@@ -703,11 +712,31 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
                     "asyncgen": agen,
                 })
 
-    async def shutdown_default_executor(self, *args):  # *args: ignore the 3.12 timeout arg
+    async def shutdown_default_executor(self, timeout=None):
         ex = self._default_executor
         self._default_executor = None
-        if ex is not None:
-            ex.shutdown(wait=False)
+        if ex is None:
+            return
+        # shutdown(wait=True) blocks, so do the join on its own thread and wake
+        # ourselves when it lands: asyncio.run() must not return while executor
+        # threads are still live. Mirrors BaseEventLoop._do_shutdown.
+        import threading
+        waiter = self.create_future()
+
+        def _join():
+            try:
+                ex.shutdown(wait=True)
+            except BaseException as exc:
+                self.call_soon_threadsafe(waiter.set_exception, exc)
+            else:
+                self.call_soon_threadsafe(waiter.set_result, None)
+
+        thread = threading.Thread(target=_join)
+        thread.start()
+        try:
+            await waiter
+        finally:
+            thread.join(timeout)
 
     def set_debug(self, enabled):
         # Debug mode is not implemented; get_debug() (from BaseEventLoop) stays False.

@@ -395,10 +395,11 @@ class _AsyncTextFile:
         return line
 
     async def write(self, s):
+        n = len(s)  # characters written, counted before newline translation
         if self._write_nl and "\n" in s:
             s = s.replace("\n", self._write_nl)
         await self._bin.write(self._encoder.encode(s))
-        return len(s)
+        return n
 
     async def writelines(self, lines):
         for line in lines:
@@ -513,5 +514,14 @@ class _OpenContext:
 def open(file, mode="r", buffering=-1, encoding=None, errors=None,
          newline=None, closefd=True, opener=None):
     """Open a file for async I/O on the running blazio. Signature mirrors
-    aiofiles.open()/builtins.open(); returns an awaitable async-context-manager."""
+    aiofiles.open()/builtins.open(); returns an awaitable async-context-manager.
+
+    ``buffering`` and ``opener`` are accepted for signature compatibility but
+    rejected rather than silently ignored: reads and writes always go through
+    the _CHUNK-sized buffer, and the open runs as an ev.FileOpen completion, not
+    through a Python callable."""
+    if buffering != -1:
+        raise NotImplementedError("custom buffering is not supported")
+    if opener is not None:
+        raise NotImplementedError("opener is not supported")
     return _OpenContext(file, mode, encoding, errors, newline, closefd)

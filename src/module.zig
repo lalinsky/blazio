@@ -66,9 +66,8 @@ inline fn iovAdvance(iov: anytype, n: usize) void {
 // associated with the loop's completion port. zio associates sockets it creates
 // (net_open) or accepts, but not the external Python sockets blazio runs sock_*
 // on, so associate them here. Idempotent: an already-associated socket errors,
-// which we ignore. No-op on the poll/uring backends. Transports route their
-// setup through sock_connect/sock_accept, so the hot-path NetRecv/NetSend
-// inherit the association at no per-op cost.
+// which we ignore. No-op on the poll/uring backends. A transport associates
+// once at construction, so its hot-path NetRecv/NetSend pay nothing per op.
 inline fn iocpAssociate(rt: *Runtime, fd: osnet.fd_t) void {
     if (comptime zio.ev.backend == .iocp) {
         rt.loop.backend.postProcessFileHandle(@ptrCast(fd)) catch {};
@@ -341,12 +340,16 @@ fn handleCancel(self_obj: ?*c.PyObject, ignored: ?*c.PyObject) callconv(.c) ?*c.
     if (!self.cancelled) {
         self.cancelled = true;
         // Eagerly tear down a timer: remove it from zio's timer heap (so
-        // cancelled far-future timers don't accumulate) and free its op.
+        // cancelled far-future timers don't accumulate) and free its op. Only
+        // while still armed -- once it has fired, its completion is queued for
+        // dispatch, clearTimer is a no-op, and timerFired owns the cleanup.
         if (self.timer_op) |op_ptr| {
             const op: *TimerOp = @ptrCast(@alignCast(op_ptr));
-            op.rt.loop.clearTimer(&op.timer);
-            if (op.handle) |h| c.Py_DecRef(h); // the op's ref to this handle
-            gpa.destroy(op);
+            if (op.timer.c.state == .running) {
+                op.rt.loop.clearTimer(&op.timer);
+                if (op.handle) |h| c.Py_DecRef(h); // the op's ref to this handle
+                gpa.destroy(op);
+            }
             self.timer_op = null;
         }
         clearRef(&self.callback);
@@ -845,19 +848,28 @@ var sockfuture_spec = c.PyType_Spec{
     .slots = &sockfuture_slots,
 };
 
-/// Parse a Python int fd argument at tuple position `idx` into an ev NetHandle.
-fn fdArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?osnet.fd_t {
-    const obj = c.PyTuple_GetItem(args, idx) orelse return null;
-    const v = c.PyLong_AsLong(obj);
+// Socket handles round-trip through Python as ints. Use the long long forms:
+// c_long is 32-bit on win64, where a SOCKET is a 64-bit handle.
+fn sockFdFromPy(obj: ?*c.PyObject) ?osnet.fd_t {
+    const v = c.PyLong_AsLongLong(obj);
     if (v == -1 and c.PyErr_Occurred() != null) return null;
     return handleFromInt(osnet.fd_t, v);
 }
 
-/// Parse a Python int argument at tuple position `idx` as a raw c_long (for
+fn sockFdToPy(fd: osnet.fd_t) ?*c.PyObject {
+    return c.PyLong_FromUnsignedLongLong(intFromHandle(fd));
+}
+
+/// Parse a Python int fd argument at tuple position `idx` into an ev NetHandle.
+fn fdArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?osnet.fd_t {
+    return sockFdFromPy(c.PyTuple_GetItem(args, idx) orelse return null);
+}
+
+/// Parse a Python int argument at tuple position `idx` as a raw integer (for
 /// values that aren't socket fds, e.g. a file descriptor for sendfile).
-fn intArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?c_long {
+fn intArg(args: ?*c.PyObject, idx: c.Py_ssize_t) ?c_longlong {
     const obj = c.PyTuple_GetItem(args, idx) orelse return null;
-    const v = c.PyLong_AsLong(obj);
+    const v = c.PyLong_AsLongLong(obj);
     if (v == -1 and c.PyErr_Occurred() != null) return null;
     return v;
 }
@@ -918,7 +930,7 @@ fn recvDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     _ = loop_ptr;
     const op: *RecvOp = @ptrCast(@alignCast(comp.userdata.?));
     const outcome: OpOutcome = if (comp.cast(ev.NetRecv).getResult()) |n|
-        .{ .ok = c.PyBytes_FromStringAndSize(op.buf.ptr, @intCast(n)) }
+        okOrOom(c.PyBytes_FromStringAndSize(op.buf.ptr, @intCast(n)))
     else |err|
         .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
@@ -1087,7 +1099,7 @@ fn sendfileDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     _ = loop_ptr;
     const op: *SendFileOp = @ptrCast(@alignCast(comp.userdata.?));
     const outcome: OpOutcome = if (comp.cast(ev.NetSendFile).getResult()) |n|
-        .{ .ok = c.PyLong_FromUnsignedLongLong(@intCast(n)) }
+        okOrOom(c.PyLong_FromUnsignedLongLong(@intCast(n)))
     else |err|
         .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
@@ -1152,7 +1164,7 @@ fn waitDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
     const outcome: OpOutcome = if (comp.cast(ev.ProcessWait).getResult()) |status| blk: {
         // asyncio's returncode: negative signal number, else the exit code.
         const rc: c_long = if (status.signal) |s| -@as(c_long, s) else status.code;
-        break :blk .{ .ok = c.PyLong_FromLong(rc) };
+        break :blk okOrOom(c.PyLong_FromLong(rc));
     } else |err| .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
     c.Py_DecRef(op.fut);
@@ -1163,8 +1175,7 @@ fn waitDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
 /// so this replaces a SIGCHLD child watcher.
 fn loopWaitPid(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c.PyObject {
     const rt = rtOf(self_obj) orelse return closedError();
-    const pid_l = c.PyLong_AsLong(c.PyTuple_GetItem(args, 0) orelse return null);
-    if (pid_l == -1 and c.PyErr_Occurred() != null) return null;
+    const pid_l = intArg(args, 0) orelse return null; // a HANDLE on Windows
 
     const fut = newSockFuture(self_obj) orelse return null;
     const op = gpa.create(WaitOp) catch {
@@ -1344,7 +1355,10 @@ fn acceptDone(loop_ptr: *ev.Loop, comp: *ev.Completion) void {
             osnet.close(handle);
             break :blk .{ .ok = null };
         }
-        break :blk .{ .ok = c.PyLong_FromLong(@intCast(intFromHandle(handle))) };
+        // Same if we can't even build the result: don't leak the connection.
+        const res = okOrOom(sockFdToPy(handle));
+        if (res == .err) osnet.close(handle);
+        break :blk res;
     } else |err| .{ .err = err };
     _ = finishSockOp(op.fut, outcome);
     c.Py_DecRef(op.fut);
@@ -2594,7 +2608,12 @@ fn transportDealloc(self_obj: ?*c.PyObject) callconv(.c) void {
     c.PyObject_GC_UnTrack(self_obj);
     const self: *TransportObject = @ptrCast(@alignCast(self_obj));
     if (self.st) |st| {
-        // If connection_lost never ran (e.g. object dropped early), release refs.
+        // If connection_lost never ran (e.g. object dropped early), transportFinalize
+        // never unlinked us, so drop out of the live list before freeing `st` --
+        // otherwise close()'s drain walks a freed node. Guarded: after finalize
+        // both links are null and unlinking again would clear the whole list.
+        if (!st.conn_lost_called) transportUnlink(st);
+        // Likewise release refs finalize would have dropped.
         if (st.protocol) |p| c.Py_DecRef(p);
         if (st.sockobj) |s| c.Py_DecRef(s);
         if (st.extra) |e| c.Py_DecRef(e);
@@ -2668,8 +2687,11 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
 
     const fd_obj = c.PyObject_CallMethodNoArgs(sock, str_fileno) orelse return null;
     defer c.Py_DecRef(fd_obj);
-    const fd_l = c.PyLong_AsLong(fd_obj);
-    if (fd_l == -1 and c.PyErr_Occurred() != null) return null;
+    const fd = sockFdFromPy(fd_obj) orelse return null;
+    // Not every socket reaching here came through sock_connect/sock_accept:
+    // create_connection(sock=...) passes one in, and the server's backlog drain
+    // takes them straight from a synchronous socket.accept().
+    iocpAssociate(rt, fd);
 
     const obj = c.PyType_GenericAlloc(@ptrCast(transport_type), 0) orelse return null;
     const self: *TransportObject = @ptrCast(@alignCast(obj));
@@ -2697,7 +2719,7 @@ fn loopMakeTransport(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*
         .sockobj = sock,
         .extra = extra,
         .server = server_ref,
-        .fd = handleFromInt(osnet.fd_t, fd_l),
+        .fd = fd,
         .recv_buf = buf,
     };
     self.st = st;
