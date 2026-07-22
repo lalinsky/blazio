@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "blazio"
-version = "0.0.0"
+version = "0.1.0"
 description = "A drop-in asyncio event loop for CPython, backed by zio.ev"
 readme = "README.md"
 requires-python = ">=3.12"
