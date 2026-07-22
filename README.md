@@ -71,7 +71,7 @@ sharply while the ratio between them holds:
 pip install git+https://github.com/lalinsky/blazio
 ```
 
-Requires CPython 3.12 and [Zig] 0.16 on `PATH`.
+Requires CPython 3.12 or newer and [Zig] 0.16 on `PATH`.
 
 From a checkout, with the tests:
 
