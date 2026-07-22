@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import functools
 import os
 import socket
@@ -72,8 +73,12 @@ class _NullSelector:
         raise KeyError(fd)
 
 
-def _bind(callback, args):
-    return callback if not args else functools.partial(callback, *args)
+def _bind(callback, args, context):
+    cb = callback if not args else functools.partial(callback, *args)
+    # Readiness callbacks run in the context captured when they were registered,
+    # as asyncio's own Handle does. Re-running one Context sequentially is fine;
+    # only re-entering it would not be.
+    return cb if context is None else functools.partial(context.run, cb)
 
 
 class EventLoop(_Loop, asyncio.AbstractEventLoop):
@@ -451,15 +456,16 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     # readiness and re-arms, giving level-triggered semantics. The Python layer
     # just binds *args and picks the direction (0 = read, 1 = write).
 
-    # Private variants (int fd, no coercion) used by the pipe transports.
-    def _add_reader(self, fd, callback, *args):
-        self._add_poller(fd, 0, _bind(callback, args))
+    # Private variants (int fd, no coercion) used by the pipe and datagram
+    # transports, which pass the context they captured (3.15+).
+    def _add_reader(self, fd, callback, *args, context=None):
+        self._add_poller(fd, 0, _bind(callback, args, context))
 
     def _remove_reader(self, fd):
         return self._remove_poller(fd, 0)
 
-    def _add_writer(self, fd, callback, *args):
-        self._add_poller(fd, 1, _bind(callback, args))
+    def _add_writer(self, fd, callback, *args, context=None):
+        self._add_poller(fd, 1, _bind(callback, args, context))
 
     def _remove_writer(self, fd):
         return self._remove_poller(fd, 1)
@@ -467,7 +473,8 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     def add_reader(self, fd, callback, *args):
         if sys.platform == "win32":
             raise NotImplementedError("add_reader is not supported on Windows")
-        self._add_reader(_fileno(fd), callback, *args)
+        self._add_reader(_fileno(fd), callback, *args,
+                         context=contextvars.copy_context())
 
     def remove_reader(self, fd):
         return self._remove_reader(_fileno(fd))
@@ -475,7 +482,8 @@ class EventLoop(_Loop, asyncio.AbstractEventLoop):
     def add_writer(self, fd, callback, *args):
         if sys.platform == "win32":
             raise NotImplementedError("add_writer is not supported on Windows")
-        self._add_writer(_fileno(fd), callback, *args)
+        self._add_writer(_fileno(fd), callback, *args,
+                         context=contextvars.copy_context())
 
     def remove_writer(self, fd):
         return self._remove_writer(_fileno(fd))
