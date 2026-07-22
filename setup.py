@@ -22,7 +22,11 @@ class ZigBuildExt(build_ext):
         zig = os.environ.get("ZIG", "zig")
         optimize = os.environ.get("BLAZIO_ZIG_OPTIMIZE", "ReleaseFast")
         include = sysconfig.get_path("include")  # headers of the building interpreter
-        cmd = [zig, "build", f"-Doptimize={optimize}", f"-Dpython-include={include}"]
+        # Build into our own temp prefix, so a build for one interpreter never
+        # leaves an artifact where a build (or run) for another would find it.
+        prefix = os.path.abspath(os.path.join(self.build_temp, "zig"))
+        cmd = [zig, "build", f"-Doptimize={optimize}", f"-Dpython-include={include}",
+               "--prefix", prefix]
         if sys.platform == "win32":
             # Windows links the Python import library; point Zig at it.
             lib_dir = os.path.join(sys.base_prefix, "libs")
@@ -32,7 +36,7 @@ class ZigBuildExt(build_ext):
         else:
             artifact = "_blazio.so"
         subprocess.check_call(cmd, cwd=HERE)
-        built = os.path.join(HERE, "python", "blazio", artifact)
+        built = os.path.join(prefix, "lib", artifact)
         dest = self.get_ext_fullpath(ext.name)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copyfile(built, dest)

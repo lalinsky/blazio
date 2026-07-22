@@ -5,13 +5,22 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const is_windows = target.result.os.tag == .windows;
 
-    // Where to find Python.h. Defaults to the system CPython 3.12 headers;
-    // override with -Dpython-include=/path (e.g. from `python3-config --includes`).
+    // Which interpreter to build against. The header path is asked of that
+    // interpreter rather than hardcoded, so `zig build` cannot silently target a
+    // different version than the one you run. -Dpython-include overrides it
+    // outright; setup.py passes that for the interpreter pip is installing into.
+    const python_exe = b.option(
+        []const u8,
+        "python",
+        "Python interpreter to build against (default: python3)",
+    ) orelse "python3";
     const python_include = b.option(
         []const u8,
         "python-include",
         "Path to the CPython development headers (dir containing Python.h)",
-    ) orelse "/usr/include/python3.12";
+    ) orelse std.mem.trim(u8, b.run(&.{
+        python_exe, "-c", "import sysconfig; print(sysconfig.get_path('include'))",
+    }), " \t\r\n");
 
     // Windows must link the Python import library: unlike an ELF/Mach-O shared
     // object, a Windows DLL cannot leave the CPython symbols undefined for the
@@ -56,14 +65,14 @@ pub fn build(b: *std.Build) void {
     });
     if (!is_windows) lib.linker_allow_shlib_undefined = true;
 
-    // Install with the suffix CPython expects (`.pyd` on Windows, `.so`
-    // elsewhere), no `lib` prefix, dropped into the package dir so the built
-    // extension imports as `blazio._blazio`.
+    // Install under the prefix (zig-out/lib by default) with the suffix CPython
+    // expects and no `lib` prefix. Deliberately NOT into python/blazio: that is
+    // one shared, untagged file, and since setup.py drives this same build for
+    // whichever interpreter pip is installing into, writing there lets one
+    // install leave a wrong-ABI extension behind for another to pick up. setup.py
+    // passes --prefix and copies to its own build dir; for a working tree, an
+    // editable install puts a properly ABI-tagged copy in the package dir.
     const ext_name = if (is_windows) "_blazio.pyd" else "_blazio.so";
-    const install = b.addInstallFileWithDir(
-        lib.getEmittedBin(),
-        .{ .custom = "../python/blazio" },
-        ext_name,
-    );
+    const install = b.addInstallFileWithDir(lib.getEmittedBin(), .lib, ext_name);
     b.getInstallStep().dependOn(&install.step);
 }
