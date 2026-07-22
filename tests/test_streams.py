@@ -39,11 +39,7 @@ def test_streams_echo():
         await server.wait_closed()
         return "ok"
 
-    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-    try:
-        assert asyncio.run(main()) == "ok"
-    finally:
-        asyncio.set_event_loop_policy(None)
+    assert asyncio.run(main(), loop_factory=blazio.new_event_loop) == "ok"
 
 
 def test_protocol_transport_contract():
@@ -82,11 +78,7 @@ def test_protocol_transport_contract():
         await server.wait_closed()
         return "ok"
 
-    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-    try:
-        assert asyncio.run(main()) == "ok"
-    finally:
-        asyncio.set_event_loop_policy(None)
+    assert asyncio.run(main(), loop_factory=blazio.new_event_loop) == "ok"
     assert "made" in events and ("data", b"ping") in events
 
 
@@ -106,11 +98,7 @@ def test_serve_forever_cancellable():
             pass
         return "ok"
 
-    asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-    try:
-        assert asyncio.run(main()) == "ok"
-    finally:
-        asyncio.set_event_loop_policy(None)
+    assert asyncio.run(main(), loop_factory=blazio.new_event_loop) == "ok"
 
 
 if __name__ == "__main__":

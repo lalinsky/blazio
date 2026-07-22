@@ -75,4 +75,4 @@ jobs:
       - name: Install and smoke-test
         run: |
           python -m pip install dist/*.whl
-          python -c "import asyncio, blazio; asyncio.set_event_loop_policy(blazio.EventLoopPolicy()); asyncio.run(asyncio.sleep(0)); print('ok')"
+          python -c "import asyncio, blazio; asyncio.run(asyncio.sleep(0), loop_factory=blazio.new_event_loop); print('ok')"

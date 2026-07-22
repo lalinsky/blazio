@@ -9,8 +9,6 @@ asynchronous file I/O.
 import asyncio
 import blazio
 
-asyncio.set_event_loop_policy(blazio.EventLoopPolicy())
-
 async def main():
     reader, writer = await asyncio.open_connection("example.com", 80)
     writer.write(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
@@ -18,11 +16,11 @@ async def main():
     print(await reader.read())
     writer.close()
 
-asyncio.run(main())
+asyncio.run(main(), loop_factory=blazio.new_event_loop)
 ```
 
-That policy call is the only change; the rest of your program is standard
-`asyncio`.
+That `loop_factory` argument is the only change; the rest of your program is
+standard `asyncio`.
 
 ## Async files
 

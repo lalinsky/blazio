@@ -17,12 +17,10 @@ pytestmark = pytest.mark.skipif(
 
 def _run(coro_factory):
     loop = blazio.new_event_loop()
-    asyncio.set_event_loop(loop)
     try:
         return loop.run_until_complete(coro_factory())
     finally:
         loop.close()
-        asyncio.set_event_loop(None)
 
 
 def test_exec_capture_stdout():

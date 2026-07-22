@@ -50,10 +50,8 @@ def test_buffered_protocol_echo():
         return result["server"].get_buffer_calls
 
     loop = blazio.new_event_loop()
-    asyncio.set_event_loop(loop)
     try:
         calls = loop.run_until_complete(main(loop))
     finally:
         loop.close()
-        asyncio.set_event_loop(None)
     assert calls >= 2  # the buffered path was actually exercised
