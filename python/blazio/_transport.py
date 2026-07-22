@@ -93,7 +93,15 @@ class _Server(asyncio.AbstractServer):
         for sock in self._sockets:
             sock.listen(self._backlog)
             sock.setblocking(False)
-            self._accept_tasks.append(self._loop.create_task(self._accept_loop(sock)))
+            task = self._loop.create_task(self._accept_loop(sock))
+            # The accept task owns the socket: its sock_accept stays armed until
+            # zio reaps the completion, so closing the fd in close() would pull it
+            # out from under an in-flight op (and free the number for reuse while
+            # zio still has it registered). Close from the done callback rather
+            # than a finally inside the coroutine -- a task cancelled before its
+            # first step never runs its body at all, so a finally would not fire.
+            task.add_done_callback(lambda _t, s=sock: s.close())
+            self._accept_tasks.append(task)
 
     async def _accept_loop(self, sock):
         while True:
@@ -166,12 +174,15 @@ class _Server(asyncio.AbstractServer):
         if sockets is None:
             return
         self._sockets = None
-        for task in self._accept_tasks:
-            task.cancel()
-        self._accept_tasks = []
-        for sock in sockets:
-            sock.close()
+        started = self._serving
         self._serving = False
+        for task in self._accept_tasks:
+            task.cancel()  # kept for wait_closed(); each closes its own socket
+        if not started:
+            # No accept task was ever created to own these, so close them here;
+            # otherwise each task's done callback does it once its op is reaped.
+            for sock in sockets:
+                sock.close()
         if self._serve_forever_fut is not None and not self._serve_forever_fut.done():
             self._serve_forever_fut.cancel()
         if self._active_count == 0:
@@ -188,6 +199,12 @@ class _Server(asyncio.AbstractServer):
             waiter = self._loop.create_future()
             self._waiters.append(waiter)
             await waiter
+        # An accept task closes its listening socket only after its sock_accept
+        # has been reaped, so join them here: a resolved wait_closed() then means
+        # the fds are really gone, not just that we asked for them to go.
+        tasks, self._accept_tasks = self._accept_tasks, []
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def serve_forever(self):
         if self._serve_forever_fut is not None:
