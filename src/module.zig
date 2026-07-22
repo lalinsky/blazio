@@ -75,6 +75,19 @@ inline fn iocpAssociate(rt: *Runtime, fd: osnet.fd_t) void {
     }
 }
 
+// Maps a CRT file descriptor to its underlying Windows HANDLE.
+extern "c" fn _get_osfhandle(fd: c_int) callconv(.c) isize;
+
+// Convert a Python file descriptor to a native file handle. On POSIX the fd is
+// the handle; on Windows Python hands us a CRT fd, but the OS file APIs (e.g.
+// TransmitFile behind NetSendFile) need the real HANDLE.
+inline fn fileHandleFromInt(v: anytype) zfs.fd_t {
+    if (is_windows) {
+        return @ptrFromInt(@as(usize, @bitCast(_get_osfhandle(@intCast(v)))));
+    }
+    return @intCast(v);
+}
+
 // Module-level globals, initialized in PyInit__blazio.
 var handle_type: ?*c.PyObject = null; // our native Handle type
 var str_create_future: ?*c.PyObject = null; // interned "create_future"
@@ -1117,7 +1130,7 @@ fn loopSockSendfile(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) ?*c
     c.Py_IncRef(fut); // op's ref
     op.rt = rt;
     op.bufs = .{ buf0, buf1 };
-    op.sendfile = ev.NetSendFile.init(sock_fd, handleFromInt(zfs.fd_t, file_fd), offset, limit, op.bufs);
+    op.sendfile = ev.NetSendFile.init(sock_fd, fileHandleFromInt(file_fd), offset, limit, op.bufs);
     op.sendfile.c.callback = sendfileDone;
     op.sendfile.c.userdata = op;
     sockExtra(fut).comp = &op.sendfile.c; // arm cancellation before submitting
