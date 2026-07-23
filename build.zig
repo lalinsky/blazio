@@ -42,11 +42,18 @@ pub fn build(b: *std.Build) void {
     });
     const zio_mod = zio_dep.module("zio");
 
+    // Strip in release builds. ELF keeps DWARF inline in the .so, and without
+    // this a ReleaseFast wheel ships several MB of debug info that no pip user
+    // needs (Mach-O/PE keep debug in a sidecar, so only Linux was bloated).
+    // Debug builds (the default for an editable dev install) keep their symbols.
+    const strip = optimize != .Debug;
+
     const mod = b.createModule(.{
         .root_source_file = b.path("src/module.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .strip = strip,
     });
     mod.addImport("zio", zio_mod);
     mod.addIncludePath(.{ .cwd_relative = python_include });
