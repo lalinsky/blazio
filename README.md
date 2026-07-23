@@ -68,10 +68,12 @@ sharply while the ratio between them holds:
 ## Install
 
 ```bash
-pip install git+https://github.com/lalinsky/blazio
+pip install blazio
 ```
 
-Requires CPython 3.12 or newer and [Zig] 0.16 on `PATH`.
+Prebuilt wheels cover Linux (x86_64), macOS (arm64), and Windows (x86_64) on
+CPython 3.12, 3.13, and 3.14. On other platforms pip builds from source; the
+build pulls in [Zig] on its own, so no toolchain setup is needed either way.
 
 From a checkout, with the tests:
 
